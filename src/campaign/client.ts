@@ -8,6 +8,7 @@ import type { CampaignAccess, CampaignMode } from './access';
 import { campaignApiPath, httpsOrigin } from './endpoint';
 
 const externalApi = (import.meta.env.VITE_CAMPAIGN_API_ORIGIN as string | undefined)?.trim();
+export const campaignUsesRemoteApi = Boolean(externalApi);
 const apiBase = externalApi ? httpsOrigin(externalApi) + campaignApiPath : APP_BASE + campaignApiPath.slice(1);
 const keyName = externalApi ? `room-factory-campaign-key:${apiBase}` : 'room-factory-campaign-key';
 let temporaryKey = '';
@@ -111,11 +112,10 @@ export function isStaleCampaignView(previous: CampaignView, current: CampaignVie
     && (current.player.revision < previous.player.revision || current.minute < previous.minute));
 }
 
-export function campaignUrl(mode: 'map' | 'factory' | 'solo', campaign: CampaignMode = 'multiplayer'): string {
+export function campaignUrl(mode: 'map' | 'factory' | 'workshop', campaign: CampaignMode = 'multiplayer'): string {
   const url = new URL(APP_BASE, location.origin);
-  if (mode !== 'solo') {
-    url.searchParams.set('campaign', campaign === 'multiplayer' ? mode : mode === 'map' ? campaign : `${campaign}-factory`);
-  }
+  const route = mode === 'workshop' || campaign === 'multiplayer' ? mode : mode === 'map' ? campaign : `${campaign}-factory`;
+  url.searchParams.set('campaign', route);
   return url.href;
 }
 

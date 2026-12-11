@@ -64,7 +64,7 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
     <div class="campaign-shell">
       <header class="campaign-header">
         <div class="frontier-brand">
-          <a href="${campaignUrl('solo')}" aria-label="Room Factory AR" class="frontier-brand-mark">
+          <a href="${campaignUrl('map', mode)}" aria-label="Штаб кампании" class="frontier-brand-mark">
             <svg viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M16 3 27 9v14l-11 6-11-6V9zM5 9l11 6 11-6m-11 6v14m-5-17 11-6m-5 12 10-5"/></svg>
           </a>
           <div><small>${mode === 'solo' ? 'Одиночная кампания' : mode === 'training' ? 'Учебная кампания' : 'Room Factory AR'}</small><h1>Промышленный рубеж</h1></div>
@@ -163,6 +163,7 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
           <button class="btn" data-command="logout">Выйти</button>
         </details>
       </div>
+      <footer><a class="btn" href="${campaignUrl('workshop')}">Локальная мастерская</a></footer>
     </div>`;
 }
 

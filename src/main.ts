@@ -3,12 +3,14 @@ import './styles/hud.css';
 import './styles/dialogs.css';
 import { AppController } from './app/app-controller';
 import { Screens, mountScreensTemplate } from './ui/screens';
-import { multiplayerCampaign } from './campaign/client';
+import { campaignUsesRemoteApi, multiplayerCampaign } from './campaign/client';
 import type { CampaignAccess } from './campaign/access';
 import type { CampaignView } from './campaign/model';
 
 async function boot(): Promise<void> {
-  const mode = new URLSearchParams(location.search).get('campaign');
+  const params = new URLSearchParams(location.search);
+  const defaultToCampaign = campaignUsesRemoteApi && !params.has('mode') && !params.has('mockAR');
+  const mode = params.get('campaign') ?? (defaultToCampaign ? 'map' : null);
   let campaign: CampaignView | undefined;
   let campaignAccess: CampaignAccess | undefined;
   if (mode === 'map' || mode === 'factory' || mode === 'solo' || mode === 'solo-factory' || mode === 'training' || mode === 'training-factory') {
