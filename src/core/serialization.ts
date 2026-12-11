@@ -9,7 +9,7 @@ import {
   MAX_BUILDINGS,
   MAX_LEVELS,
 } from './constants';
-import { isItem, isRawResource, isRecipe, RECIPES } from './recipes';
+import { conveyorCapacity, isItem, isRawResource, isRecipe, readConveyorRouting, RECIPES } from './recipes';
 import { initialProduction } from './production';
 import {
   cellKey,
@@ -108,8 +108,11 @@ function parseBuilding(
   if (input.resource !== undefined && (type !== 'extractor' || !isRawResource(input.resource))) return invalid(`Некорректный ресурс здания ${id}.`);
   if (input.recipe !== undefined && (type !== 'processor' || !isRecipe(input.recipe))) return invalid(`Некорректный рецепт здания ${id}.`);
   if (input.liftDirection !== undefined && (type !== 'lift' || !['up', 'down'].includes(String(input.liftDirection)))) return invalid(`Некорректное направление подъёмника ${id}.`);
+  const routing = readConveyorRouting(input.conveyorRouting);
+  if (input.conveyorRouting !== undefined && (type !== 'conveyor' || !routing)) return invalid(`Некорректная разводка конвейера ${id}.`);
+  if (input.nextSplitSide !== undefined && (routing?.mode !== 'split' || typeof input.nextSplitSide !== 'boolean')) return invalid(`Некорректный выход развилки ${id}.`);
   const recipe = RECIPES[isRecipe(input.recipe) ? input.recipe : 'parts'];
-  const capacity = type === 'processor' ? recipe.inputs.length : spec.bufferCapacity;
+  const capacity = type === 'processor' ? recipe.inputs.length : type === 'conveyor' ? conveyorCapacity(routing) : spec.bufferCapacity;
   if (
     !isFiniteNumber(progress) ||
     progress < -1e-9 ||
@@ -153,6 +156,8 @@ function parseBuilding(
     ...(type === 'extractor' ? { resource: isRawResource(input.resource) ? input.resource : 'ore' } : {}),
     ...(type === 'processor' ? { recipe: (input.recipe ?? 'parts') as Building['recipe'], output: output as ItemType[] } : {}),
     ...(type === 'lift' ? { liftDirection: (input.liftDirection ?? 'up') as 'up' | 'down' } : {}),
+    ...(routing && routing.mode !== 'straight' ? { conveyorRouting: routing } : {}),
+    ...(typeof input.nextSplitSide === 'boolean' ? { nextSplitSide: input.nextSplitSide } : {}),
     progress: Math.max(0, progress),
     buffer: normalizedBuffer,
     purchaseSource,

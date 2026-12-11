@@ -63,6 +63,9 @@
 .inspector__row>span{color:var(--metal)}
 .inspector__row strong{font-weight:400;text-align:right;max-width:70%;font-family:var(--font-mono)}
 .inspector__configuration{margin:0 0 6px}
+.conveyor-config{min-width:0;margin:6px 0;padding:8px;border:1px solid var(--line);font-size:11px}
+.conveyor-config label{display:grid;gap:4px;margin:6px 0}
+.conveyor-config select{width:100%;min-height:36px;font-size:11px;background:var(--panel-solid);border:1px solid var(--line)}
 .inspector__actions{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:12px}
 .progress{height:2px;background:var(--line);margin-top:12px}
 .progress__fill{height:100%;display:block;background:var(--teal);width:0}
@@ -90,3 +93,37 @@
  .hud__stats .stat__value{font-size:clamp(11px,3.1vw,16px)}
 }
 @media(max-width:360px){.hud__actions>.icon-btn{width:36px}}
+
+.campaign-workshop .workshop-map-link{width:auto;padding:0 10px;text-decoration:none;color:#203638;font-size:12px}
+.campaign-workshop .inspector-root{top:calc(124px + var(--safe-top));width:320px;max-height:calc(100% - 285px)}
+.inspector-workshop{margin:10px 0;padding:9px;background:#d6e0df;border:1px solid #91a6a4;color:#233536}
+.workshop-profile{display:grid;gap:3px;padding:8px 10px;background:#243437;color:#edf0e3;border-left:4px solid #e8ad4c}
+.workshop-profile[data-equipment-silhouette=electronics],.workshop-profile[data-equipment-silhouette=cooling]{border-color:#6bcbdd}
+.workshop-profile[data-equipment-silhouette=reactor],.workshop-profile[data-equipment-silhouette=terminal]{border-color:#87c6a5}
+.workshop-profile small{font:10px var(--font-mono);color:#bfcdc2}
+.workshop-profile strong{font-size:14px}
+.workshop-gauges{display:grid;gap:4px;margin:9px 0}
+.workshop-gauges label{display:grid;grid-template-columns:52px 1fr 32px;gap:4px;align-items:center;font:10px var(--font-mono)}
+.workshop-gauges meter{width:100%;height:13px}
+.workshop-gauges output{text-align:right}
+.workshop-reason{font:11px/1.35 var(--font-sans);margin:7px 0;overflow-wrap:anywhere}
+.workshop-ports{display:flex;gap:5px;margin:6px 0}
+.workshop-ports button{flex:1}
+.workshop-ports [aria-pressed=true]{background:#d4ede0;border-color:#528d75}
+.workshop-priority{display:flex;align-items:center;gap:6px;margin:6px 0;font-size:11px}
+.workshop-cargo{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px;margin:6px 0}
+.workshop-cargo label{display:grid;gap:4px;font-size:11px}
+.workshop-cargo select{max-width:100%;min-height:44px;background:var(--panel-solid);border:1px solid var(--line);font-size:11px}
+.workshop-recovery{margin:8px 0;padding:7px 0;border-top:1px solid var(--line);font-size:11px}
+.workshop-recovery p{margin:6px 0;overflow-wrap:anywhere}
+.workshop-settings summary{font:650 12px var(--font-sans);cursor:pointer;padding:7px 0}
+.workshop-settings label{display:grid;gap:4px;font:11px var(--font-sans);margin:7px 0}
+.workshop-settings select{min-height:33px;width:100%;font-size:12px;padding:4px;border:1px solid #819490;background:#edf3f0;color:#233536}
+.workshop-settings input{width:100%}
+.workshop-settings p{font:10px var(--font-mono);margin:7px 0}
+@media(max-width:700px){.campaign-workshop .inspector-root{left:60px;right:9px;top:auto;width:auto;max-height:calc(100dvh - var(--toolbar-height,200px) - 115px)}}
+@media(max-width:440px){.campaign-workshop .workshop-map-link{padding:0 6px;font-size:10px}}
+@media(max-width:700px){.campaign-workshop .stat--parts{display:flex}}
+.campaign-workshop .workshop-map-link{pointer-events:auto}
+.campaign-workshop .hud__brand,.campaign-workshop .hud__brand span{color:#e0e9df}
+.campaign-workshop .desktop-hint{color:#c3d1ca}

@@ -3,8 +3,33 @@ import './styles/hud.css';
 import './styles/dialogs.css';
 import { AppController } from './app/app-controller';
 import { Screens, mountScreensTemplate } from './ui/screens';
+import { multiplayerCampaign } from './campaign/client';
+import type { CampaignAccess } from './campaign/access';
+import type { CampaignView } from './campaign/model';
 
-function boot(): void {
+async function boot(): Promise<void> {
+  const mode = new URLSearchParams(location.search).get('campaign');
+  let campaign: CampaignView | undefined;
+  let campaignAccess: CampaignAccess | undefined;
+  if (mode === 'map' || mode === 'factory' || mode === 'solo' || mode === 'solo-factory' || mode === 'training' || mode === 'training-factory') {
+    campaignAccess = mode.startsWith('solo') ? (await import('./campaign/solo')).openSoloCampaign()
+      : mode.startsWith('training') ? (await import('./campaign/training')).openTrainingCampaign() : multiplayerCampaign;
+    let errorMessage: string | undefined;
+    if (mode.endsWith('factory')) {
+      try {
+        campaign = await campaignAccess.read();
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message : 'Не удалось открыть завод кампании.';
+      }
+    }
+    if (!campaign) {
+      const root = document.createElement('main');
+      document.getElementById('app')!.replaceChildren(root);
+      const { mountDashboard } = await import('./campaign/dashboard');
+      await mountDashboard(root, errorMessage, campaignAccess);
+      return;
+    }
+  }
   const sceneCanvas = document.getElementById('scene-canvas');
   const canvasHost = document.getElementById('canvas-host');
   const uiRoot = document.getElementById('ui-root');
@@ -15,17 +40,11 @@ function boot(): void {
   // Fields in Screens query the mounted template, so mounting must happen first.
   mountScreensTemplate(uiRoot);
   const screens = new Screens(uiRoot);
-  const app = new AppController({ sceneCanvas, canvasHost, screens });
+  const app = new AppController({ sceneCanvas, canvasHost, screens, campaign, campaignAccess });
   window.addEventListener('pagehide', () => app.dispose(), { once: true });
 }
 
-try {
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot, { once: true });
-  } else {
-    boot();
-  }
-} catch (error) {
+function showBootError(error: unknown): void {
   console.error(error);
   const fallback = document.createElement('div');
   fallback.className = 'fatal-error';
@@ -37,4 +56,14 @@ try {
   const pre = fallback.querySelector('pre');
   if (pre) pre.textContent = error instanceof Error ? error.stack ?? error.message : String(error);
   document.body.appendChild(fallback);
+}
+
+function start(): void {
+  void boot().catch(showBootError);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', start, { once: true });
+} else {
+  start();
 }

@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { LEVEL_HEIGHT, PALETTE } from '../core/constants';
-import type { Building, BuildingType } from '../core/types';
+import type { Building, BuildingType, ConveyorRouting } from '../core/types';
 import type { ConveyorShape } from '../core/conveyor-topology';
-import { recipeOf } from '../core/recipes';
+import type { EquipmentId } from '../campaign/content';
+import { IndustrialEquipment, industrialAppearance } from './industrial-equipment';
+import { hasIngredients, recipeOf } from '../core/recipes';
 import { CargoDisplay, CargoModels } from './cargo-models';
 import { createConveyorVisual, type ConveyorMaterials, type ConveyorVisual } from './conveyor-renderer';
 import { createContactPatch, createLedMaterial, createSaleFlash, ledColor, type SaleFlash } from './visual-effects';
@@ -129,7 +131,12 @@ export class BuildingVisual {
   private readonly rotor: THREE.Object3D | null = null;
   private readonly drill: THREE.Object3D | null = null;
   private readonly contactPatch: THREE.Mesh;
+  private readonly routingMarks = new THREE.Group();
+  private routingKey = '';
   private readonly pistons: Piston[] = [];
+  private equipment: IndustrialEquipment | null = null;
+  private equipmentKey = '';
+  private readonly hiddenForEquipment = new Map<THREE.Object3D, boolean>();
   private lastElapsed = 0;
   private readonly spawnAtSeconds = performance.now() / 1000;
 
@@ -167,7 +174,7 @@ export class BuildingVisual {
         break;
       case 'conveyor':
         this.conveyor = createConveyorVisual(materials);
-        this.group.add(this.conveyor.group);
+        this.group.add(this.conveyor.group, this.routingMarks);
         break;
       case 'processor': {
         this.cargo = new CargoDisplay(materials.cargoModels);
@@ -185,9 +192,58 @@ export class BuildingVisual {
     this.conveyor?.setShape(shape);
   }
 
-  update(building: Building, elapsedSeconds: number, brownout: boolean, reducedMotion = false, paused = false): void {
+  setConveyorRouting(routing?: ConveyorRouting): void {
+    const key = routing ? `${routing.mode}/${'side' in routing ? routing.side : ''}` : '';
+    if (key === this.routingKey) return;
+    this.routingKey = key;
+    for (const mark of this.routingMarks.children) (mark as THREE.Mesh).geometry.dispose();
+    this.routingMarks.clear();
+    if (!routing || routing.mode === 'straight') return;
+    if (routing.mode === 'buffer') {
+      for (let index = 0; index < 4; index++) {
+        this.routingMarks.add(box(0.06, 0.045, 0.11, this.materials.graphite, -0.37, 0.17, index * 0.17 - 0.255));
+      }
+      return;
+    }
+    if (!('side' in routing)) return;
+    const side = routing.side === 'right' ? 1 : -1;
+    const material = routing.mode === 'filter' ? this.materials.teal : routing.mode === 'priority' ? this.materials.amber : this.materials.light;
+    this.routingMarks.add(box(0.26, 0.025, 0.045, material, 0.22 * side, 0.155));
+    const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.14, 3), material);
+    arrow.position.set(0.4 * side, 0.155, 0);
+    arrow.rotation.z = -side * Math.PI / 2;
+    this.routingMarks.add(arrow);
+  }
+
+  setIndustrialAppearance(building: Building, id: EquipmentId | null): void {
+    const appearance = id ? industrialAppearance(building, id) : null;
+    const key = appearance ? `${appearance.shape}/${appearance.cells}/${appearance.trim}` : '';
+    if (key === this.equipmentKey) return;
+    this.equipmentKey = key;
+    this.equipment?.dispose();
+    this.equipment = null;
+    for (const [object, visible] of this.hiddenForEquipment) object.visible = visible;
+    this.hiddenForEquipment.clear();
+    if (!appearance) return;
+    this.equipment = new IndustrialEquipment(appearance);
+    if (!this.equipment.overlay) {
+      for (const child of this.group.children) {
+        if (child === this.contactPatch || child === this.cargo?.group) continue;
+        this.hiddenForEquipment.set(child, child.visible);
+        child.visible = false;
+      }
+    }
+    this.group.add(this.equipment.group);
+  }
+
+  update(building: Building, elapsedSeconds: number, brownout: boolean, reducedMotion = false, paused = false, wear = 0): void {
     const dt = Math.max(0, Math.min(0.1, elapsedSeconds - this.lastElapsed));
     this.lastElapsed = elapsedSeconds;
+    if (building.conveyorRouting?.mode === 'buffer') {
+      for (const [index, mark] of this.routingMarks.children.entries()) {
+        (mark as THREE.Mesh).material = index < building.buffer.length ? this.materials.teal : this.materials.graphite;
+      }
+    }
     const motionElapsed = reducedMotion ? 0 : elapsedSeconds;
     const powered = building.enabled && !brownout;
     const age = Math.max(0, elapsedSeconds - this.spawnAtSeconds);
@@ -200,6 +256,9 @@ export class BuildingVisual {
     for (const material of this.ledMaterials) material.color.setHex(color);
 
     this.flash?.update(dt);
+    const busy = building.type === 'processor' ? hasIngredients(building) && !building.output?.length
+      : building.type === 'generator' || building.type === 'extractor' || !!building.buffer.length;
+    this.equipment?.update(motionElapsed, powered && !paused && wear < 100 && busy, building.enabled, wear >= 100);
 
     switch (building.type) {
       case 'lift':
@@ -245,6 +304,7 @@ export class BuildingVisual {
   }
 
   dispose(): void {
+    this.equipment?.dispose();
     this.conveyor?.dispose();
     this.cargo?.group.removeFromParent();
     this.flash?.dispose();

@@ -1,6 +1,8 @@
-import { RAW_RESOURCES, type Building, type ItemType, type RawResource, type RecipeId } from './types';
+import { INDUSTRIAL_LABELS, INDUSTRIAL_RECIPES, type IndustrialRecipeId, type IndustrialItem } from './industry-catalog';
+import { RAW_RESOURCES, type Building, type ConveyorRouting, type ItemType, type RawResource, type RecipeId } from './types';
 
 export const ITEM_LABELS: Record<ItemType, string> = {
+  ...INDUSTRIAL_LABELS,
   ore: 'Руда', copper: 'Медь', resin: 'Полимерное сырьё', sand: 'Кварцевый песок', lithium: 'Литиевое сырьё',
   plate: 'Пластина', wire: 'Провод', alloy: 'Сплав', module: 'Модуль',
   pellets: 'Гранулы', plastic: 'Пластик', 'copper-foil': 'Медная фольга', 'insulated-wire': 'Провод в изоляции',
@@ -9,7 +11,9 @@ export const ITEM_LABELS: Record<ItemType, string> = {
   frame: 'Рама', motors: 'Комплект моторов', rotors: 'Комплект винтов', cell: 'Ячейка питания',
   battery: 'Батарея', airframe: 'Силовая рама', avionics: 'Блок электроники', drone: 'Дрон',
 };
+const industryColors = Object.fromEntries(Object.keys(INDUSTRIAL_LABELS).map((id, index) => [id, ['#ae8250', '#80949c', '#9c849e', '#76967e'][index % 4]])) as Record<IndustrialItem, string>;
 export const ITEM_COLORS: Record<ItemType, string> = {
+  ...industryColors,
   ore: '#596674', copper: '#b67a58', resin: '#dbaf70', sand: '#dfcfa4', lithium: '#9aaccb',
   plate: '#bbc6d0', wire: '#c18145', alloy: '#7e9b9a', module: '#465b78',
   pellets: '#dcc390', plastic: '#e2b94e', 'copper-foil': '#c27b4f', 'insulated-wire': '#517ba4',
@@ -25,16 +29,23 @@ export const RECIPE_GROUPS = {
   mechanics: 'Механика',
   power: 'Питание',
   assembly: 'Сборка дрона',
+  industry: 'Промышленность кампании',
 } as const;
 export interface Recipe {
   label: string;
   inputs: readonly ItemType[];
   output?: ItemType;
   credits?: number;
+  research?: string;
   seconds: number;
   group?: keyof typeof RECIPE_GROUPS;
 }
+const industryRecipes = Object.fromEntries(Object.entries(INDUSTRIAL_RECIPES).map(([id, [output, seconds, research, ...inputs]]): [string, Recipe] => [
+  id, { output, label: id === output ? ITEM_LABELS[output] : `${ITEM_LABELS[output]} · ${inputs.map(item => ITEM_LABELS[item]).join(' + ')}`, seconds, inputs, group: 'industry', research },
+])) as Record<IndustrialRecipeId, Recipe>;
+
 export const RECIPES: Record<RecipeId, Recipe> = {
+  ...industryRecipes,
   parts: { label: 'Деталь · руда → 12 кр.', inputs: ['ore'], credits: 12, seconds: 2.5 },
   plate: { label: 'Пластина · руда → пластина', inputs: ['ore'], output: 'plate', seconds: 2.5 },
   wire: { label: 'Провод · медь → провод', inputs: ['copper'], output: 'wire', seconds: 2.5 },
@@ -98,10 +109,26 @@ export function hasIngredients(building: Building): boolean {
     return true;
   });
 }
+
+export function readConveyorRouting(input: unknown): ConveyorRouting | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const { mode, side, item } = input as Record<string, unknown>;
+  if (mode === 'straight' || mode === 'buffer') return { mode };
+  if (side !== 'left' && side !== 'right') return undefined;
+  if (mode === 'split' || mode === 'priority') return { mode, side };
+  if (mode === 'filter' && isItem(item)) return { mode, side, item };
+  return undefined;
+}
+
+export function conveyorCapacity(routing: ConveyorRouting | undefined): number {
+  return routing?.mode === 'buffer' ? 4 : 1;
+}
+
 export function acceptsItem(building: Building, item: ItemType): boolean {
   if (building.type === 'processor') {
     const needed = recipeOf(building).inputs.filter(input => input === item).length;
     return needed > building.buffer.filter(input => input === item).length;
   }
-  return (building.type === 'conveyor' || building.type === 'lift') && building.buffer.length < 1;
+  if (building.type === 'conveyor') return building.buffer.length < conveyorCapacity(building.conveyorRouting);
+  return building.type === 'lift' && building.buffer.length < 1;
 }

@@ -1,6 +1,6 @@
 import { BUILDING_SPECS, BUILDING_TYPES, MAX_LEVELS } from '../core/constants';
 import { RECIPES } from '../core/recipes';
-import { formatRecipeInputs, RECIPE_OPTIONS, RESOURCE_OPTIONS } from './recipe-options';
+import { CAMPAIGN_RECIPE_OPTIONS, CAMPAIGN_RESOURCE_OPTIONS, formatRecipeInputs, RECIPE_OPTIONS, RESOURCE_OPTIONS } from './recipe-options';
 import type { BuildingType, Direction, FactoryState, RawResource, RecipeId } from '../core/types';
 import { moduleIcon } from './icons';
 
@@ -76,6 +76,11 @@ export class Toolbar {
     this.floors.querySelector<HTMLButtonElement>('[data-testid="floor-up"]')!.onclick = () => { if (this.enabled) callbacks.onLevel(Math.min(MAX_LEVELS - 1, this.level + 1)); };
     this.floors.querySelector<HTMLButtonElement>('[data-testid="floor-down"]')!.onclick = () => { if (this.enabled) callbacks.onLevel(Math.max(0, this.level - 1)); };
     this.floors.querySelector<HTMLButtonElement>('[data-testid="floor-overview"]')!.onclick = () => { if (this.enabled) callbacks.onOverview(); };
+  }
+  setCampaignOptions(): void {
+    this.resource.innerHTML = CAMPAIGN_RESOURCE_OPTIONS;
+    this.recipe.innerHTML = CAMPAIGN_RECIPE_OPTIONS;
+    this.recipe.dispatchEvent(new Event('change'));
   }
   getConfiguration(type: BuildingType): {resource?: RawResource; recipe?: RecipeId; liftDirection?: 'up' | 'down'} {
     if (type === 'extractor') return {resource: this.resource.value as RawResource};

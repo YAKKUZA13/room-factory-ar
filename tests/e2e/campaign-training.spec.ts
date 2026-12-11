@@ -1,0 +1,72 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test } from '@playwright/test';
+import { preview } from 'vite';
+import { trainingOrderId } from '../../src/campaign/training';
+import { clickCell, selectTool, waitForBuildings } from './helpers';
+
+test('builds a training line, delivers the order and unlocks actual campaign registration', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'One complete workshop and registration scenario is sufficient.');
+  test.setTimeout(75_000);
+  const folder = await mkdtemp(join(tmpdir(), 'room-factory-training-'));
+  const env = { ROOM_FACTORY_INVITE: 'training-browser-test', ROOM_FACTORY_CAMPAIGN_FILE: join(folder, 'save.json') };
+  const previous = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
+  Object.assign(process.env, env);
+  let server: Awaited<ReturnType<typeof preview>> | undefined;
+  try {
+    server = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'silent' });
+    const address = server.httpServer.address();
+    if (!address || typeof address === 'string') throw new Error('Веб-сервер учебной кампании не запустился.');
+    const root = `http://127.0.0.1:${address.port}/room-factory-ar/`;
+    await page.goto(`${root}?campaign=training-factory&mode=3d&debug=1`);
+    await expect(page.getByTestId('floor-current')).toHaveText('01');
+    await selectTool(page, 'generator');
+    await clickCell(page, 2, 2);
+    await waitForBuildings(page, 1);
+    await selectTool(page, 'extractor');
+    await page.getByTestId('tool-rotate').click();
+    await clickCell(page, 3, 4);
+    await waitForBuildings(page, 2);
+    await selectTool(page, 'conveyor');
+    await clickCell(page, 4, 4);
+    await waitForBuildings(page, 3);
+    await selectTool(page, 'processor');
+    await page.getByTestId('placement-recipe').selectOption('plate');
+    await clickCell(page, 5, 4);
+    await waitForBuildings(page, 4);
+    await page.getByTestId('tool-cancel').click();
+    await clickCell(page, 5, 4);
+    await page.getByRole('button', { name: 'Отгрузка', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Отгрузка', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+    await page.getByRole('link', { name: 'Карта', exact: true }).click();
+    const guide = page.locator('#campaign-learning');
+    await expect(guide).toContainText('выберите сборочный хаб', { timeout: 25_000 });
+    await page.reload();
+    await expect(guide).toContainText('выберите сборочный хаб');
+    await page.getByRole('button', { name: 'Отправить груз', exact: true }).click();
+    await page.getByRole('searchbox', { name: 'Поиск по складам фракции' }).fill('Сборочный хаб');
+    await page.locator('[data-map-search-results] [data-map-store="foundry-hub"]').click();
+    await page.getByRole('combobox', { name: 'Контракт', exact: true }).selectOption(trainingOrderId);
+    await page.getByRole('button', { name: 'Отправить транспорт', exact: true }).click();
+    await expect(guide.getByRole('heading', { name: 'Обучение пройдено' })).toBeVisible({ timeout: 28_000 });
+
+    await guide.getByRole('link', { name: 'Перейти в сетевую кампанию' }).click();
+    await page.getByText('Получить завод по приглашению', { exact: true }).click();
+    const registration = page.locator('#campaign-join');
+    await registration.getByLabel('Имя', { exact: true }).fill('Новый технолог');
+    await registration.getByLabel('Логин', { exact: true }).fill('learner');
+    await registration.getByLabel('Пароль', { exact: true }).fill('trained-workshop-test');
+    await registration.getByLabel('Код приглашения', { exact: true }).fill(env.ROOM_FACTORY_INVITE);
+    await registration.getByRole('button', { name: 'Получить завод', exact: true }).click();
+    await expect(page.locator('.frontier-player')).toContainText('Новый технолог');
+  } finally {
+    if (server) await new Promise<void>((resolve, reject) => server!.httpServer.close(error => error ? reject(error) : resolve()));
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(folder, { recursive: true, force: true });
+  }
+});

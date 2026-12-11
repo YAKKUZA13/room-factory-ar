@@ -32,6 +32,7 @@ export class Desktop3DViewer {
   private readonly factoryRenderer: FactoryRenderer;
   private readonly callbacks: ViewerCallbacks;
   private readonly scene = new THREE.Scene();
+  private environmentGrid?: THREE.GridHelper;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly renderer: THREE.WebGLRenderer;
   private readonly controls: OrbitControls;
@@ -192,6 +193,12 @@ export class Desktop3DViewer {
     return this.running;
   }
 
+  setIndustrialTheme(): void {
+    this.scene.background = new THREE.Color(0x263336);
+    this.scene.fog = new THREE.Fog(0x263336, 3.5, 9);
+    if (this.environmentGrid) this.environmentGrid.material.opacity = .12;
+  }
+
   dispose(): void {
     this.stop();
     this.resizeObserver.disconnect();
@@ -267,6 +274,7 @@ export class Desktop3DViewer {
     grid.material.transparent = true;
     grid.material.opacity = 0.3;
     this.scene.add(grid);
+    this.environmentGrid = grid;
     this.ownedGeometries.push(grid.geometry);
     this.ownedMaterials.push(grid.material);
 

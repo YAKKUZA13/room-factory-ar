@@ -1,3 +1,5 @@
+import type { IndustrialItem, IndustrialRecipeId } from './industry-catalog';
+
 /**
  * Core domain types. This module must stay free of Three.js / DOM / XR imports.
  * See SPEC.md §5.1 and §5.2.
@@ -13,9 +15,15 @@ export type RawResource = (typeof RAW_RESOURCES)[number];
 export type ItemType =
   | RawResource | 'plate' | 'wire' | 'alloy' | 'module'
   | 'pellets' | 'plastic' | 'copper-foil' | 'insulated-wire' | 'silicon' | 'chip' | 'board' | 'programmable-board' | 'controller'
-  | 'frame' | 'motors' | 'rotors' | 'cell' | 'battery' | 'airframe' | 'avionics' | 'drone';
+  | 'frame' | 'motors' | 'rotors' | 'cell' | 'battery' | 'airframe' | 'avionics' | 'drone' | IndustrialItem;
 export type RecipeId =
-  | Exclude<ItemType, RawResource> | 'parts' | 'export' | 'ship-drone';
+  | Exclude<ItemType, RawResource | IndustrialItem> | IndustrialRecipeId | 'parts' | 'export' | 'ship-drone';
+
+export type ConveyorSide = 'left' | 'right';
+export type ConveyorRouting =
+  | { mode: 'straight' | 'buffer' }
+  | { mode: 'split' | 'priority'; side: ConveyorSide }
+  | { mode: 'filter'; side: ConveyorSide; item: ItemType };
 
 export interface DailyProduction {
   day: string;
@@ -51,6 +59,8 @@ export interface Building {
   recipe?: RecipeId;
   output?: ItemType[];
   liftDirection?: 'up' | 'down';
+  conveyorRouting?: ConveyorRouting;
+  nextSplitSide?: boolean;
   /** Seconds accumulated in the current production operation. */
   progress: number;
   /** Capacity is enforced per building type and recipe. */
@@ -134,6 +144,7 @@ export interface PlaceCommand {
   resource?: RawResource;
   recipe?: RecipeId;
   liftDirection?: 'up' | 'down';
+  conveyorRouting?: ConveyorRouting;
 }
 
 export type FactoryCommand =
@@ -142,7 +153,7 @@ export type FactoryCommand =
   | { type: 'rotate'; id: BuildingId; clockwise: boolean }
   | { type: 'remove'; id: BuildingId }
   | { type: 'toggle'; id: BuildingId; enabled: boolean }
-  | { type: 'configure'; id: BuildingId; resource?: RawResource; recipe?: RecipeId; liftDirection?: 'up' | 'down' }
+  | { type: 'configure'; id: BuildingId; resource?: RawResource; recipe?: RecipeId; liftDirection?: 'up' | 'down'; conveyorRouting?: ConveyorRouting }
   | { type: 'pause'; paused: boolean }
   | { type: 'reset-factory' };
 

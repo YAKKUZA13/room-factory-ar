@@ -13,6 +13,8 @@
     "marker:generate": "node scripts/generate-marker.mjs",
     "verify:dist": "node scripts/verify-dist.mjs",
     "build": "npm run typecheck && npm run test && vite build && node scripts/copy-xr-assets.mjs && node scripts/verify-dist.mjs",
+    "build:server": "vite build --config server/vite.config.ts",
+    "start:server": "node dist-server/campaign.mjs",
     "preview": "vite preview --host 0.0.0.0"
   },
   "engines": {

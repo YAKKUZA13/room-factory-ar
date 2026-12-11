@@ -30,27 +30,35 @@ export interface StepResult {
   events: SimulationEvent[];
 }
 
-export function simulateStep(state: FactoryState, dtSeconds: number, day?: string): StepResult {
+export interface SimulationConditions {
+  brownout: boolean;
+  rates: Readonly<Record<string, number>>;
+  recordWork?: (buildingId: string, seconds: number) => void;
+  unpowered?: ReadonlySet<string>;
+}
+
+export function simulateStep(state: FactoryState, dtSeconds: number, day?: string, conditions?: SimulationConditions): StepResult {
   if (state.isPaused) return { state, events: [] };
   if (!Number.isFinite(dtSeconds) || dtSeconds <= 0) return { state, events: [] };
 
   const next = cloneFactoryState(state);
   next.simulationTimeSeconds += dtSeconds;
-  const energy = getEnergyStats(next);
-  const brownout = energy.brownout;
+  const brownout = conditions?.brownout ?? getEnergyStats(next).brownout;
   const events: SimulationEvent[] = [];
 
   for (const building of sortedBuildings(next.buildings)) {
-    if (!building.enabled) continue;
+    if (!building.enabled || conditions?.unpowered?.has(building.id)) continue;
+    const rate = conditions?.rates[building.id] ?? 1;
 
     switch (building.type) {
       case 'generator':
         break;
 
       case 'extractor': {
-        if (brownout) break;
+        if (brownout || rate <= 0) break;
         if (building.buffer.length < 1) {
-          building.progress += dtSeconds;
+          building.progress += dtSeconds * rate;
+          conditions?.recordWork?.(building.id, dtSeconds);
           if (building.progress + EPSILON >= EXTRACTOR_CYCLE_SECONDS) {
             building.progress = Math.max(0, building.progress - EXTRACTOR_CYCLE_SECONDS);
             building.buffer.push(building.resource ?? 'ore');
@@ -68,10 +76,11 @@ export function simulateStep(state: FactoryState, dtSeconds: number, day?: strin
       }
 
       case 'processor': {
-        if (brownout) break;
+        if (brownout || rate <= 0) break;
         const recipe = recipeOf(building);
         if (hasIngredients(building) && !(building.output?.length)) {
-          building.progress += dtSeconds;
+          building.progress += dtSeconds * rate;
+          conditions?.recordWork?.(building.id, dtSeconds);
           if (building.progress + EPSILON >= recipe.seconds) {
             building.progress = Math.max(0, building.progress - recipe.seconds);
             for (const item of recipe.inputs) building.buffer.splice(building.buffer.indexOf(item), 1);
@@ -108,12 +117,14 @@ export function simulateStep(state: FactoryState, dtSeconds: number, day?: strin
 
       case 'lift':
       case 'conveyor': {
-        if (brownout) break;
+        if (brownout || rate <= 0) break;
         if (building.buffer.length > 0) {
+          const previous = building.progress;
           building.progress = Math.min(
             CONVEYOR_MOVE_SECONDS,
-            building.progress + dtSeconds,
+            building.progress + dtSeconds * rate,
           );
+          if (building.progress > previous) conditions?.recordWork?.(building.id, (building.progress - previous) / rate);
         } else {
           building.progress = 0;
         }
@@ -123,7 +134,7 @@ export function simulateStep(state: FactoryState, dtSeconds: number, day?: strin
   }
 
   if (!brownout) {
-    const intents = planTransfers(next, brownout);
+    const intents = planTransfers(next, brownout, conditions?.unpowered);
     events.push(...commitTransfers(next, intents));
   }
 

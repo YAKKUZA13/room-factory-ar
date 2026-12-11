@@ -1,6 +1,6 @@
 import { CONVEYOR_MOVE_SECONDS } from './constants';
-import { buildOccupancy, cellKey, forwardCell, sortedBuildings } from './grid';
-import { conveyorAcceptsFrom, type Occupancy } from './conveyor-topology';
+import { buildOccupancy, cellKey, neighbor, sortedBuildings } from './grid';
+import { conveyorAcceptsFrom, outletOrder, type Occupancy } from './conveyor-topology';
 import { acceptsItem } from './recipes';
 import type {
   Building,
@@ -19,6 +19,7 @@ export interface TransferIntent {
   sourceZ: number;
   targetX: number;
   targetZ: number;
+  nextSplitSide?: boolean;
 }
 
 function targetAccepts(source: Building, target: Building, item: ItemType, occupancy: Occupancy): boolean {
@@ -43,14 +44,16 @@ function targetAccepts(source: Building, target: Building, item: ItemType, occup
 export function planTransfers(
   state: FactoryState,
   brownout: boolean,
+  unpowered?: ReadonlySet<string>,
 ): TransferIntent[] {
   if (brownout) return [];
   const occupancy = buildOccupancy(state.buildings);
   const intents: TransferIntent[] = [];
+  const claimed = new Set<string>();
 
   for (const source of sortedBuildings(state.buildings)) {
     const item = (source.type === 'processor' ? source.output : source.buffer)?.[0];
-    if (!source.enabled || !item) continue;
+    if (!source.enabled || !item || unpowered?.has(source.id)) continue;
 
     if (source.type === 'extractor') {
       // ready immediately when it holds ore
@@ -60,16 +63,26 @@ export function planTransfers(
       continue;
     }
 
-    const targetCell = forwardCell(source);
     const level = source.level ?? 0;
-    let target = occupancy.get(cellKey(targetCell.x, targetCell.z, level));
-    if (!target || !targetAccepts(source, target, item, occupancy)) {
-      if (source.type !== 'lift') continue;
+    let target: Building | undefined;
+    let nextSplitSide: boolean | undefined;
+    for (const direction of outletOrder(source, item)) {
+      const cell = neighbor(source, direction);
+      const candidate = occupancy.get(cellKey(cell.x, cell.z, level));
+      if (!candidate || unpowered?.has(candidate.id) || !targetAccepts(source, candidate, item, occupancy)) continue;
+      if (claimed.has(candidate.id) && source.conveyorRouting) continue;
+      target = candidate;
+      if (source.conveyorRouting?.mode === 'split') nextSplitSide = direction === source.rotation;
+      break;
+    }
+    if (!target && source.type === 'lift') {
       const otherLevel = level + (source.liftDirection === 'down' ? -1 : 1);
       target = occupancy.get(cellKey(source.x, source.z, otherLevel));
-      if (!target || target.type !== 'lift' || !targetAccepts(source, target, item, occupancy)) continue;
+      if (!target || target.type !== 'lift' || unpowered?.has(target.id) || !targetAccepts(source, target, item, occupancy)) continue;
     }
+    if (!target || claimed.has(target.id)) continue;
 
+    claimed.add(target.id);
     intents.push({
       sourceId: source.id,
       targetId: target.id,
@@ -78,20 +91,10 @@ export function planTransfers(
       sourceZ: source.z,
       targetX: target.x,
       targetZ: target.z,
+      ...(nextSplitSide !== undefined ? { nextSplitSide } : {}),
     });
   }
-
-  // Sorted by source ID already; keep a second explicit sort for clarity/stability.
-  intents.sort((a, b) => (a.sourceId < b.sourceId ? -1 : a.sourceId > b.sourceId ? 1 : 0));
-
-  const claimedTargets = new Set<string>();
-  const accepted: TransferIntent[] = [];
-  for (const intent of intents) {
-    if (claimedTargets.has(intent.targetId)) continue;
-    claimedTargets.add(intent.targetId);
-    accepted.push(intent);
-  }
-  return accepted;
+  return intents;
 }
 
 /**
@@ -112,9 +115,11 @@ export function commitTransfers(
     if (!source || !target) continue;
     const item = (source.type === 'processor' ? source.output : source.buffer)?.shift();
     if (!item) continue;
+    const emptyTarget = target.buffer.length === 0;
     target.buffer.push(item);
     if (source.type === 'conveyor' || source.type === 'lift') source.progress = 0;
-    if (target.type === 'conveyor' || target.type === 'lift') target.progress = 0;
+    if (intent.nextSplitSide !== undefined) source.nextSplitSide = intent.nextSplitSide;
+    if (emptyTarget && (target.type === 'conveyor' || target.type === 'lift')) target.progress = 0;
     events.push({
       type: 'transfer',
       fromId: source.id,

@@ -1,15 +1,39 @@
-import { cellKey, forwardCell, neighbor, oppositeDirection } from './grid';
-import type { Building, Direction } from './types';
+import { cellKey, neighbor, nextDirection, oppositeDirection } from './grid';
+import type { Building, Direction, ItemType } from './types';
 
 export type ConveyorShape = 'straight' | 'from-left' | 'from-right';
 export type Occupancy = ReadonlyMap<string, Building>;
+
+export function sideOutput(building: Building): Direction | undefined {
+  const routing = building.conveyorRouting;
+  return building.type === 'conveyor' && routing && 'side' in routing
+    ? nextDirection(building.rotation, routing.side === 'right') : undefined;
+}
+
+export function outletOrder(building: Building, item: ItemType): Direction[] {
+  const forward = building.rotation;
+  const branch = sideOutput(building);
+  const routing = building.conveyorRouting;
+  if (branch === undefined || !routing) return [forward];
+  if (routing.mode === 'filter') return [item === routing.item ? branch : forward];
+  if (routing.mode === 'priority' || building.nextSplitSide) return [branch, forward];
+  return [forward, branch];
+}
+
+function outputsTowards(source: Building, building: Building): boolean {
+  const branch = sideOutput(source);
+  const outlets = branch === undefined ? [source.rotation] : [source.rotation, branch];
+  return outlets.some(direction => {
+    const output = neighbor(source, direction);
+    return output.x === building.x && output.z === building.z;
+  });
+}
 
 function feedsFrom(building: Building, side: Direction, occupancy: Occupancy): boolean {
   const cell = neighbor(building, side);
   const source = occupancy.get(cellKey(cell.x, cell.z, building.level ?? 0));
   if (!source || source.type === 'generator') return false;
-  const output = forwardCell(source);
-  return output.x === building.x && output.z === building.z;
+  return outputsTowards(source, building);
 }
 
 /** Structural connections ignore buffers and power so a junction never flickers during production. */
@@ -33,6 +57,5 @@ export function conveyorShape(building: Building, occupancy: Occupancy): Conveyo
 export function conveyorAcceptsFrom(source: Building, target: Building, occupancy: Occupancy): boolean {
   if ((source.level ?? 0) !== (target.level ?? 0)) return false;
   const input = neighbor(target, conveyorInputDirection(target, occupancy));
-  const output = forwardCell(source);
-  return input.x === source.x && input.z === source.z && output.x === target.x && output.z === target.z;
+  return input.x === source.x && input.z === source.z && outputsTowards(source, target);
 }

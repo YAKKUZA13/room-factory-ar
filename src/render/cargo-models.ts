@@ -49,7 +49,10 @@ export class CargoModels {
     switch (item) {
       case 'ore':
       case 'copper':
-      case 'lithium': {
+      case 'lithium':
+      case 'bauxite':
+      case 'coal':
+      case 'rare': {
         const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.105), main);
         rock.scale.set(1.25, 0.76, 0.95);
         rock.rotation.set(0.35, 0.2, 0.12);
@@ -58,6 +61,10 @@ export class CargoModels {
         break;
       }
       case 'resin':
+      case 'crude':
+      case 'electrolyte':
+      case 'fuel':
+      case 'lubricant':
         cylinder(0.1, 0.15);
         cylinder(0.07, 0.025, 0, 0.155, 0, this.dark);
         break;
@@ -77,6 +84,10 @@ export class CargoModels {
         box(0.26, 0.035, 0.19, -0.025, 0.06, 0.015);
         break;
       case 'plate':
+      case 'steel':
+      case 'aluminium':
+      case 'titanium':
+      case 'composite':
         box(0.31, 0.026, 0.24);
         for (const x of [-0.1, 0, 0.1]) box(0.012, 0.012, 0.18, x, 0.028, 0, this.dark);
         break;
@@ -111,6 +122,8 @@ export class CargoModels {
         box(0.185, 0.006, 0.018, 0.018, 0.035, 0, this.metal).rotation.y = 0.65;
         break;
       case 'chip':
+      case 'processor':
+      case 'sensor':
         box(0.19, 0.07, 0.19);
         for (const x of [-0.15, 0.15]) {
           for (const z of [-0.065, 0, 0.065]) box(0.09, 0.015, 0.02, x * 0.85, 0.018, z, this.metal);
@@ -119,6 +132,8 @@ export class CargoModels {
       case 'board':
       case 'programmable-board':
       case 'controller':
+      case 'radio':
+      case 'navigation':
         box(0.31, 0.03, 0.25);
         for (const x of [-0.09, 0, 0.09]) box(0.025, 0.009, 0.18, x, 0.034, 0, this.contacts);
         if (item !== 'board') box(0.16, 0.055, 0.125, 0, 0.06, -0.02, this.dark);
@@ -128,6 +143,10 @@ export class CargoModels {
         }
         break;
       case 'motors':
+      case 'bearings':
+      case 'gears':
+      case 'shaft':
+      case 'hydraulics':
         for (const [x, z] of fourCorners) {
           cylinder(0.048, 0.085, x * 0.55, 0.043, z * 0.55);
           cylinder(0.019, 0.036, x * 0.55, 0.09, z * 0.55, this.contacts);
@@ -147,6 +166,10 @@ export class CargoModels {
         break;
       case 'battery':
       case 'avionics':
+      case 'powercell':
+      case 'transformer':
+      case 'server':
+      case 'relay':
         box(0.29, item === 'battery' ? 0.11 : 0.17, 0.2);
         for (const x of [-0.07, 0.07]) box(0.027, 0.12, 0.206, x, 0.058, 0, this.dark);
         box(0.13, 0.036, 0.05, 0, 0.071, 0.114, this.contacts);
@@ -155,6 +178,7 @@ export class CargoModels {
       case 'frame':
       case 'airframe':
       case 'drone':
+      case 'satellite':
         for (const angle of [-Math.PI / 4, Math.PI / 4]) {
           box(0.45, 0.032, 0.039, 0, 0.037).rotation.y = angle;
         }

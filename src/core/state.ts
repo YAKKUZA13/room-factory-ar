@@ -6,6 +6,7 @@ export function cloneBuilding(building: Building): Building {
     ...building,
     buffer: building.buffer.slice(),
     ...(building.output ? { output: building.output.slice() } : {}),
+    ...(building.conveyorRouting ? { conveyorRouting: { ...building.conveyorRouting } } : {}),
   };
 }
 
@@ -85,6 +86,8 @@ export function factoryStatesEqual(a: FactoryState, b: FactoryState): boolean {
       (left.level ?? 0) !== (right.level ?? 0) ||
       left.resource !== right.resource || left.recipe !== right.recipe ||
       left.liftDirection !== right.liftDirection ||
+      left.nextSplitSide !== right.nextSplitSide ||
+      JSON.stringify(left.conveyorRouting) !== JSON.stringify(right.conveyorRouting) ||
       JSON.stringify(left.output ?? []) !== JSON.stringify(right.output ?? []) ||
       left.progress !== right.progress ||
       left.purchaseSource !== right.purchaseSource ||

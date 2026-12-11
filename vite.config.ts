@@ -2,6 +2,9 @@ import { createReadStream, existsSync, statSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vitest/config';
+import { loadEnv } from 'vite';
+import { campaignServer } from './server/campaign-server';
+import { httpsOrigin } from './src/campaign/endpoint';
 
 const projectRoot = fileURLToPath(new URL('.', import.meta.url));
 const xrDist = resolve(projectRoot, 'node_modules/@8thwall/engine-binary/dist');
@@ -55,28 +58,32 @@ function xrDevAssets(): Plugin {
   };
 }
 
-export default defineConfig(({ mode }) => ({
-  // GitHub Pages project site by default; override with VITE_BASE_PATH.
-  base: normalizeBase(process.env.VITE_BASE_PATH ?? (mode === 'production' ? '/room-factory-ar/' : '/')),
-  plugins: [xrDevAssets()],
-  server: {
-    host: '0.0.0.0',
-    port: 5173,
-  },
-  preview: {
-    host: '0.0.0.0',
-    port: 4173,
-  },
-  build: {
-    target: 'es2022',
-    outDir: 'dist',
-    assetsDir: 'assets',
-    sourcemap: false,
-  },
-  test: {
-    environment: 'node',
-    include: ['tests/**/*.test.ts'],
-    exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],
-    reporters: 'default',
-  },
-}));
+export default defineConfig(({ mode }) => {
+  const remoteApi = loadEnv(mode, projectRoot, 'VITE_').VITE_CAMPAIGN_API_ORIGIN;
+  if (remoteApi?.trim()) httpsOrigin(remoteApi);
+  const base = normalizeBase(process.env.VITE_BASE_PATH ?? (mode === 'production' ? '/room-factory-ar/' : '/'));
+  return {
+    base,
+    plugins: [xrDevAssets(), campaignServer(base)],
+    server: {
+      host: '0.0.0.0',
+      port: 5173,
+    },
+    preview: {
+      host: '0.0.0.0',
+      port: 4173,
+    },
+    build: {
+      target: 'es2022',
+      outDir: 'dist',
+      assetsDir: 'assets',
+      sourcemap: false,
+    },
+    test: {
+      environment: 'node',
+      include: ['tests/**/*.test.ts'],
+      exclude: ['tests/e2e/**', 'node_modules/**', 'dist/**'],
+      reporters: 'default',
+    },
+  };
+});

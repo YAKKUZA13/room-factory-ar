@@ -41,6 +41,12 @@ import type {
   GridPoint,
 } from '../core/types';
 import { FactoryEngine } from '../core/simulation';
+import { CampaignFactoryEngine, campaignUrl, multiplayerCampaign } from '../campaign/client';
+import type { CampaignAccess } from '../campaign/access';
+import type { CampaignView } from '../campaign/model';
+import { EQUIPMENT } from '../campaign/content';
+import { footprintCells, footprintFits, reservedCells } from '../campaign/plant';
+import { factoryOutputInLastHour } from '../campaign/factory';
 import {
   createPersistedSave,
   defaultPreferences,
@@ -76,6 +82,8 @@ export interface AppControllerOptions {
   sceneCanvas: HTMLCanvasElement;
   canvasHost: HTMLElement;
   screens: Screens;
+  campaign?: CampaignView;
+  campaignAccess?: CampaignAccess;
 }
 
 type AppMode = 'desktop' | 'ar' | 'mock';
@@ -108,6 +116,9 @@ declare global {
 }
 
 export class AppController {
+  private readonly campaign?: CampaignView;
+  private readonly campaignAccess: CampaignAccess;
+  private campaignCommandStatus?: HTMLElement;
   private readonly sceneCanvas: HTMLCanvasElement;
   private readonly canvasHost: HTMLElement;
   private readonly screens: Screens;
@@ -179,6 +190,8 @@ export class AppController {
   private readonly dragNormal = new THREE.Vector3(0, 1, 0);
 
   constructor(options: AppControllerOptions) {
+    this.campaign = options.campaign;
+    this.campaignAccess = options.campaignAccess ?? multiplayerCampaign;
     this.sceneCanvas = options.sceneCanvas;
     this.canvasHost = options.canvasHost;
     this.screens = options.screens;
@@ -213,6 +226,10 @@ export class AppController {
       onToggle: (id, enabled) => this.dispatchCommand({ type: 'toggle', id, enabled }),
       onRotate: (id, clockwise) => this.dispatchCommand({ type: 'rotate', id, clockwise }),
       onConfigure: (command) => this.dispatchCommand(command),
+      onCampaign: command => {
+        if (!(this.engine instanceof CampaignFactoryEngine) || !this.canEdit()) return;
+        this.trackCampaignCommand(this.engine, this.engine.dispatchCampaign(command));
+      },
     });
     this.diagnosticsPanel = new DiagnosticsPanel(
       this.screens.diagnosticsDialog,
@@ -225,6 +242,7 @@ export class AppController {
     this.loadInitialState();
     this.engine.subscribe((state) => this.onEngineState(state));
     this.wireUi();
+    this.configureCampaignUi();
     this.wireLifecycle();
 
     this.screens.aboutVersion.textContent = `${APP_VERSION} (${COMMIT_HASH})`;
@@ -252,6 +270,7 @@ export class AppController {
     if (this.disposed) return;
     this.disposed = true;
     this.persistNow(false);
+    if (this.engine instanceof CampaignFactoryEngine) this.engine.dispose();
     this.viewer?.dispose();
     void this.adapter?.stop();
     this.arInput?.dispose();
@@ -264,7 +283,7 @@ export class AppController {
 
   private loadInitialState(): void {
     const storage = createBrowserStorage();
-    this.repository = new SaveRepository(storage);
+    this.repository = new SaveRepository(storage, this.campaign && `room-factory-campaign-${this.campaign.player.id}`);
     const loaded: LoadSaveResult = this.repository.load();
     let factory: FactoryState;
     let anchor: AnchorState = { kind: 'unbound' };
@@ -287,9 +306,61 @@ export class AppController {
       }
     }
 
-    this.engine = new FactoryEngine(factory);
+    if (this.campaign) {
+      this.engine = new CampaignFactoryEngine(this.campaign, this.campaignAccess);
+      this.tutorial = { step: 5, complete: true };
+      this.hasSave = true;
+      this.corruptRaw = null;
+    } else {
+      this.engine = new FactoryEngine(factory);
+    }
     this.anchor = this.createAnchorManager(anchor);
     this.applyPreferences();
+  }
+
+  private configureCampaignUi(): void {
+    const link = document.querySelector<HTMLAnchorElement>('#campaign-link');
+    const solo = document.querySelector<HTMLAnchorElement>('#solo-campaign-link');
+    const training = document.querySelector<HTMLAnchorElement>('#training-campaign-link');
+    if (solo) {
+      solo.href = campaignUrl('map', 'solo');
+      solo.hidden = !!this.campaign;
+    }
+    if (training) {
+      training.href = campaignUrl('map', 'training');
+      training.hidden = !!this.campaign;
+    }
+    if (link) {
+      link.href = campaignUrl('map', this.campaignAccess.mode);
+      link.textContent = this.campaign ? 'Штаб кампании' : 'Кампания «Промышленный рубеж»';
+    }
+    if (!this.campaign) return;
+    document.getElementById('app')?.classList.add('campaign-workshop');
+    document.title = 'Завод · Промышленный рубеж';
+    this.screens.productionButton.hidden = true;
+    for (const id of ['btn-new-game', 'menu-demo', 'menu-drone-demo', 'menu-production',
+      'menu-export', 'menu-import', 'menu-reset', 'help-demo']) {
+      const control = document.getElementById(id);
+      if (control) control.hidden = true;
+    }
+    const menuLink = document.createElement('a');
+    menuLink.className = 'menu-item';
+    menuLink.href = campaignUrl('map', this.campaignAccess.mode);
+    menuLink.textContent = 'Штаб кампании';
+    this.screens.menuPause.before(menuLink);
+    const mapLink = document.createElement('a');
+    mapLink.className = 'icon-btn workshop-map-link';
+    mapLink.href = campaignUrl('map', this.campaignAccess.mode);
+    mapLink.textContent = 'Карта';
+    this.screens.menuButton.before(mapLink);
+    this.campaignCommandStatus = document.createElement('div');
+    this.campaignCommandStatus.className = 'toast toast--info';
+    this.campaignCommandStatus.setAttribute('role', 'status');
+    this.campaignCommandStatus.textContent = this.campaignAccess.mode === 'multiplayer' ? 'Ожидает подтверждения сервера' : 'Сохраняю действие';
+    this.campaignCommandStatus.hidden = true;
+    document.getElementById('notifications')!.append(this.campaignCommandStatus);
+    this.toolbar.setCampaignOptions();
+    this.inspector.setCampaignOptions();
   }
 
   private createAnchorManager(state: AnchorState): AnchorManager {
@@ -480,7 +551,7 @@ export class AppController {
       this.scheduleSave();
     });
     this.screens.settingsScale.addEventListener('input', () => {
-      if (this.engine.state.buildings.length > 0) return;
+      if (this.campaign || this.engine.state.buildings.length > 0) return;
       const scale = Number(this.screens.settingsScale.value);
       if (!Number.isFinite(scale)) return;
       this.engine.replaceState({
@@ -592,6 +663,7 @@ export class AppController {
     }
     this.syncChrome();
     this.onEngineState(this.engine.state);
+    if (this.campaign && !this.overview) this.toggleOverview();
     this.scheduleSave();
     this.simulation.reset();
     this.diagnosticsLog.info('mode', 'desktop 3D started');
@@ -605,7 +677,10 @@ export class AppController {
       onDoubleTap: (x, y) => this.handleDoubleTap(x, y),
       onBuildingGrab: (x, y) => {
         if (this.mode !== 'desktop' || this.screens.gameUi.hidden || !this.canEdit() || this.overview || this.editTool.mode === 'delete' || this.editTool.mode === 'move') return false;
-        const id = this.factoryRenderer.pickBuilding(x, y, this.viewer!.getCamera(), this.sceneCanvas.getBoundingClientRect());
+        const camera = this.viewer!.getCamera();
+        const viewport = this.sceneCanvas.getBoundingClientRect();
+        const cell = this.editTool.mode === 'place' ? this.factoryRenderer.pickCell(x, y, camera, viewport) : null;
+        const id = this.pickBuildingForEdit(x, y, camera, viewport, cell);
         if (!id) return false;
         this.startMove(id);
         return true;
@@ -620,6 +695,7 @@ export class AppController {
       onHoverEnd: () => { if (!this.pendingCell) this.clearHover(); },
     });
     this.viewer.setPerformanceMode(this.preferences.performanceMode);
+    if (this.campaign) this.viewer.setIndustrialTheme();
   }
 
   private async startArFlow(): Promise<void> {
@@ -864,7 +940,7 @@ export class AppController {
     this.screens.showScreen('scanning');
     this.screens.setDesktopHintVisible(false);
     this.screens.setScanHint(uiStrings.scanningHint);
-    this.screens.setScanScaleEnabled(this.engine.state.buildings.length === 0);
+    this.screens.setScanScaleEnabled(!this.campaign && this.engine.state.buildings.length === 0);
     this.screens.setScaleValue(this.placement.getScale());
     this.screens.scanScale.value = String(this.placement.getScale());
     this.toolbar.setEnabled(false);
@@ -906,7 +982,7 @@ export class AppController {
     const pose = this.placement.getPose();
     if (!pose) return;
     this.factoryRenderer.setPlacementPreview(pose, true);
-    if (this.engine.state.buildings.length === 0) {
+    if (!this.campaign && this.engine.state.buildings.length === 0) {
       this.factoryRenderer.setCellSize(this.placement.getCellSize());
     }
   }
@@ -921,7 +997,7 @@ export class AppController {
       this.notifications.warning(uiStrings.freePlacementLocked);
       return;
     }
-    if (this.engine.state.buildings.length === 0) {
+    if (!this.campaign && this.engine.state.buildings.length === 0) {
       const cellSize = this.placement.getCellSize();
       if (Math.abs(cellSize - this.engine.state.cellSizeMeters) > 1e-6) {
         this.engine.replaceState({
@@ -950,7 +1026,8 @@ export class AppController {
     this.arInput?.setDragEnabled(false);
     this.syncChrome();
     this.syncHud(this.engine.state);
-    if (this.tutorial.complete) this.screens.hideTutorial();
+    if (this.campaign) this.updateTutorial(this.engine.state);
+    else if (this.tutorial.complete) this.screens.hideTutorial();
     else this.screens.setTutorial(this.tutorial.step, false);
     this.notifications.success(temporary ? uiStrings.temporarySaved : uiStrings.placed);
     this.persistNow(false);
@@ -1288,7 +1365,11 @@ export class AppController {
   }
 
   private onEngineState(state: Readonly<FactoryState>): void {
-    this.factoryRenderer.updateFactory(state);
+    const policy = this.engine instanceof CampaignFactoryEngine ? this.engine.policy : undefined;
+    this.factoryRenderer.setIndustrialEquipment(this.campaign ? policy?.machinery ?? {} : null, policy?.status?.shed);
+    if (policy) this.factoryRenderer.setReservations(reservedCells(state, policy));
+    else if (this.campaign) this.factoryRenderer.setReservations([]);
+    this.factoryRenderer.updateFactory(state, policy?.status?.brownout);
     this.syncHud(state);
     this.updateTutorial(state);
     this.syncInspector(state);
@@ -1303,7 +1384,8 @@ export class AppController {
   }
 
   private syncHud(state: Readonly<FactoryState>): void {
-    const energy = getEnergyStats(state);
+    const campaign = this.engine instanceof CampaignFactoryEngine ? this.engine : null;
+    const energy = campaign?.policy?.status ?? getEnergyStats(state);
     const limit = state.simulationTimeSeconds;
     this.productionTimes = this.productionTimes.filter((time) => time >= limit - 60);
     const windowSeconds = Math.max(1, Math.min(60, state.simulationTimeSeconds));
@@ -1311,13 +1393,19 @@ export class AppController {
       state.totalPartsSold > 0 ? Math.round((this.productionTimes.length * 60) / windowSeconds) : 0;
     this.screens.setHud({
       credits: state.credits,
-      supply: energy.supply,
-      demand: energy.demand,
+      supply: Number(energy.supply.toFixed(1)),
+      demand: Number(energy.demand.toFixed(1)),
       partsPerMinute,
-      totalParts: state.totalPartsSold,
+      totalParts: campaign ? factoryOutputInLastHour(campaign.policy, campaign.minute) : state.totalPartsSold,
       brownout: energy.brownout,
       paused: state.isPaused,
     });
+    if (campaign) {
+      const box = document.getElementById('hud-parts')?.closest('.stat');
+      const label = box?.querySelector('.stat__label');
+      if (label && label.textContent !== 'Выпуск / ч') label.textContent = 'Выпуск / ч';
+      box?.setAttribute('title', 'Фактические поставки на заводской склад за последние 60 игровых минут');
+    }
   }
 
   private syncInspector(state: Readonly<FactoryState>): void {
@@ -1332,11 +1420,26 @@ export class AppController {
       this.factoryRenderer.setSelectedBuilding(null);
       return;
     }
-    this.inspector.show(building, getEnergyStats(state).brownout);
+    const campaign = this.engine instanceof CampaignFactoryEngine ? this.engine : null;
+    const gridLoss = campaign?.policy?.status?.brownout ?? getEnergyStats(state).brownout;
+    this.inspector.show(building, gridLoss || campaign?.policy?.status?.shed?.includes(building.id) === true);
+    if (campaign) this.inspector.inspectIndustrial(building, { role: campaign.role, policy: campaign.policy, research: campaign.research,
+      ports: campaign.ports, warehouse: campaign.warehouse, locked: campaign.ended, paused: state.isPaused });
     this.factoryRenderer.setSelectedBuilding(building.id);
   }
 
   private updateTutorial(state: Readonly<FactoryState>): void {
+    if (this.engine instanceof CampaignFactoryEngine) {
+      const starter = this.engine.ended ? undefined : this.engine.starter;
+      this.factoryRenderer.setStarterHint(starter?.cell);
+      const guidance = this.engine.guidance;
+      if (guidance && this.sessionStarted) this.screens.setWorkshopObjective(
+        guidance.completed ? 'Обучение пройдено' : 'Обучение кампании', guidance.text,
+      );
+      else if (starter && !starter.complete && this.sessionStarted) this.screens.setWorkshopObjective(starter.title, starter.detail);
+      else this.screens.hideTutorial();
+      return;
+    }
     if (this.tutorial.complete) {
       return;
     }
@@ -1466,8 +1569,7 @@ export class AppController {
     this.clearHover();
     this.editTool = { mode: 'inspect' };
     this.screens.setPlacementHint(null);
-    this.inspector.show(building, getEnergyStats(this.engine.state).brownout);
-    this.factoryRenderer.setSelectedBuilding(id);
+    this.syncInspector(this.engine.state);
     this.toolbar.update(this.engine.state, this.editTool, this.toolbarRotation());
   }
 
@@ -1482,7 +1584,19 @@ export class AppController {
     const canvas = this.getActiveCanvas();
     if (!camera || !canvas) return;
     const viewport = canvas.getBoundingClientRect();
-    if (this.overview) { this.notifications.warning('Выберите этаж стрелками слева, чтобы редактировать завод.'); return; }
+    if (this.overview) {
+      if (this.campaign) {
+        const id = this.factoryRenderer.pickBuilding(clientX, clientY, camera, viewport);
+        const building = this.engine.state.buildings.find(item => item.id === id);
+        if (building) {
+          this.changeLevel(building.level ?? 0);
+          this.selectBuilding(building.id);
+          return;
+        }
+      }
+      this.notifications.warning('Выберите этаж стрелками слева, чтобы редактировать завод.');
+      return;
+    }
 
     if (this.editTool.mode === 'delete') {
       const id = this.factoryRenderer.pickBuilding(clientX, clientY, camera, viewport);
@@ -1490,9 +1604,11 @@ export class AppController {
       return;
     }
     if (this.editTool.mode === 'place' || this.editTool.mode === 'move') {
-      const selected = this.factoryRenderer.pickBuilding(clientX, clientY, camera, viewport);
-      if (selected && this.editTool.mode === 'place') { this.selectBuilding(selected); return; }
       const cell = this.factoryRenderer.pickCell(clientX, clientY, camera, viewport);
+      if (this.editTool.mode === 'place') {
+        const selected = this.pickBuildingForEdit(clientX, clientY, camera, viewport, cell);
+        if (selected) { this.selectBuilding(selected); return; }
+      }
       if (!cell) {
         this.clearHover();
         return;
@@ -1562,19 +1678,20 @@ export class AppController {
   private confirmPlacement(): void {
     if (!this.canEdit() || this.overview || !this.pendingCell || (this.editTool.mode !== 'place' && this.editTool.mode !== 'move')) return;
     const cell = this.pendingCell;
-    if (this.editTool.mode === 'move') {
-      const id = this.editTool.id;
-      if (this.dispatchCommand({ type: 'move', id, ...cell, level: this.activeLevel, rotation: this.placementRotation })) {
-        this.cancelTool();
+    const tool = this.editTool;
+    if (tool.mode === 'move') {
+      this.dispatchCommand({ type: 'move', id: tool.id, ...cell, level: this.activeLevel, rotation: this.placementRotation }, () => {
+        if (this.editTool === tool && this.pendingCell === cell) this.cancelTool();
         this.notifications.success('Постройка перемещена');
-      }
+      });
       return;
     }
-    if (this.dispatchCommand({ type: 'place', buildingType: this.editTool.buildingType, x: cell.x, z: cell.z,
-      rotation: this.placementRotation, level: this.activeLevel, ...this.toolbar.getConfiguration(this.editTool.buildingType) })) {
+    this.dispatchCommand({ type: 'place', buildingType: tool.buildingType, x: cell.x, z: cell.z,
+      rotation: this.placementRotation, level: this.activeLevel, ...this.toolbar.getConfiguration(tool.buildingType) }, () => {
+      if (this.editTool !== tool || this.pendingCell !== cell) return;
       this.clearHover();
       this.screens.setPlacementHint(this.placementHint());
-    }
+    });
   }
 
   private startMove(id: string): void {
@@ -1594,11 +1711,32 @@ export class AppController {
     this.toolbar.setPending(false);
   }
 
+  private pickBuildingForEdit(x: number, y: number, camera: THREE.Camera, viewport: DOMRect, cell: GridPoint | null): string | null {
+    const id = this.factoryRenderer.pickBuilding(x, y, camera, viewport);
+    if (!id || !cell) return id;
+    const building = this.engine.state.buildings.find(candidate => candidate.id === id);
+    if (!building) return null;
+    // While placing, an adjacent model can overlap a free cell in the camera view.
+    const policy = this.engine instanceof CampaignFactoryEngine ? this.engine.policy : undefined;
+    const footprint = EQUIPMENT[policy?.machinery[id]?.equipment ?? 'standard'].footprint;
+    return footprintCells(building, footprint).some(point => point.x === cell.x && point.z === cell.z) ? id : null;
+  }
+
   private placementAllowed(cell: GridPoint): boolean {
     const tool = this.editTool;
     if (tool.mode !== 'place' && tool.mode !== 'move') return false;
     const occupied = this.engine.state.buildings.some(b => b.x === cell.x && b.z === cell.z && (b.level ?? 0) === this.activeLevel && (tool.mode !== 'move' || b.id !== tool.id));
-    return !occupied && (tool.mode === 'move' || placementPrice(this.engine.state, tool.buildingType) !== null);
+    if (occupied || (tool.mode === 'place' && placementPrice(this.engine.state, tool.buildingType) === null)) return false;
+    const policy = this.engine instanceof CampaignFactoryEngine ? this.engine.policy : undefined;
+    if (!policy) return true;
+    if (tool.mode === 'place') return !reservedCells(this.engine.state, policy).some(
+      reserved => reserved.level === this.activeLevel && reserved.x === cell.x && reserved.z === cell.z,
+    );
+    const candidate = cloneFactoryState(this.engine.state);
+    const building = candidate.buildings.find(item => item.id === tool.id);
+    if (!building) return false;
+    Object.assign(building, { x: cell.x, z: cell.z, rotation: tool.rotation, level: this.activeLevel });
+    return footprintFits(candidate, policy);
   }
 
   private placementHint(pending = false): string {
@@ -1688,20 +1826,37 @@ export class AppController {
     return this.engine.state.buildings.find(b => b.id === this.selectedId)?.rotation ?? this.placementRotation;
   }
 
-  private dispatchCommand(command: FactoryCommand): boolean {
+  private dispatchCommand(command: FactoryCommand, onConfirmed?: () => void): void {
     if (['place', 'move', 'rotate', 'remove', 'toggle', 'configure'].includes(command.type) && !this.canEdit()) {
       this.notifications.warning(uiStrings.arEditLocked);
-      return false;
+      return;
     }
-    const result = this.engine.dispatch(command);
+    if (this.engine instanceof CampaignFactoryEngine) {
+      this.trackCampaignCommand(this.engine, this.engine.dispatchConfirmed(command), onConfirmed);
+      return;
+    }
+    this.handleCommandResult(this.engine.dispatch(command), onConfirmed);
+  }
+
+  private trackCampaignCommand(engine: CampaignFactoryEngine, request: Promise<ReturnType<FactoryEngine['dispatch']>>, onConfirmed?: () => void): void {
+    const status = this.campaignCommandStatus;
+    if (status) status.hidden = !engine.pending;
+    void request.then(result => {
+      if (this.disposed) return;
+      if (status) status.hidden = !engine.pending;
+      this.handleCommandResult(result, onConfirmed);
+    });
+  }
+
+  private handleCommandResult(result: ReturnType<FactoryEngine['dispatch']>, onConfirmed?: () => void): void {
     if (!result.ok) {
       this.notifications.error(this.localizedError(result.error));
-      return false;
+      return;
     }
     this.commandDirty = true;
     this.scheduleSave();
     this.syncChrome();
-    return true;
+    onConfirmed?.();
   }
 
   private async requestRemove(id: string): Promise<void> {
@@ -1721,17 +1876,18 @@ export class AppController {
       });
       if (!result.confirmed) return;
     }
-    if (this.dispatchCommand({ type: 'remove', id })) {
-      this.selectBuilding(null);
+    this.dispatchCommand({ type: 'remove', id }, () => {
+      if (this.selectedId === id) this.selectBuilding(null);
       this.notifications.info(uiStrings.removed);
-    }
+    });
   }
 
   private togglePause(): void {
     const next = !this.engine.state.isPaused;
-    this.dispatchCommand({ type: 'pause', paused: next });
-    this.screens.setPaused(next);
-    this.diagnosticsLog.info('simulation', next ? 'paused' : 'resumed');
+    this.dispatchCommand({ type: 'pause', paused: next }, () => {
+      this.screens.setPaused(next);
+      this.diagnosticsLog.info('simulation', next ? 'paused' : 'resumed');
+    });
   }
 
   // --------------------------------------------------------------- saving --
@@ -1886,7 +2042,7 @@ export class AppController {
 
   private syncScaleSetting(): void {
     const scale = this.engine.state.cellSizeMeters / 0.1;
-    const locked = this.engine.state.buildings.length > 0;
+    const locked = !!this.campaign || this.engine.state.buildings.length > 0;
     this.screens.settingsScale.value = String(scale);
     this.screens.settingsScaleValue.textContent = `${scale.toFixed(2)}×`;
     this.screens.settingsScale.disabled = locked;

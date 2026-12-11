@@ -1,5 +1,5 @@
 import { BUILDING_SPECS, BUILDING_TYPES, MAX_BUILDINGS, MAX_LEVELS } from './constants';
-import { isRawResource, isRecipe } from './recipes';
+import { conveyorCapacity, isRawResource, isRecipe, readConveyorRouting } from './recipes';
 import { buildingCost, placementPrice } from './economy';
 import { buildOccupancy, cellKey, isDirection, isInsideGrid, nextDirection } from './grid';
 import { createInitialFactoryState } from './initial-world';
@@ -78,12 +78,20 @@ export function applyCommand(
       const building = state.buildings.find(b => b.id === command.id);
       if (!building) return fail('building-not-found', 'Здание не найдено.');
       if (!validConfiguration(building.type, command)) return fail('invalid-command', 'Недопустимая настройка модуля.');
-      if (building.buffer.length || building.output?.length) return fail('invalid-command', 'Дождитесь освобождения буфера перед сменой рецепта.');
+      const routing = readConveyorRouting(command.conveyorRouting);
+      if (routing ? building.buffer.length > conveyorCapacity(routing) : building.buffer.length || building.output?.length) {
+        return fail('invalid-command', 'Извлеките лишний груз или дождитесь освобождения буфера.');
+      }
       const next = cloneFactoryState(state);
       const target = next.buildings.find(b => b.id === command.id)!;
       if (command.recipe !== undefined) target.recipe = command.recipe;
       if (command.resource !== undefined) target.resource = command.resource;
       if (command.liftDirection !== undefined) target.liftDirection = command.liftDirection;
+      if (routing) {
+        if (routing.mode === 'straight') delete target.conveyorRouting;
+        else target.conveyorRouting = routing;
+        delete target.nextSplitSide;
+      }
       target.progress = 0;
       return ok(next);
     }
@@ -168,6 +176,7 @@ function placeBuilding(
   }
 
   const { id, nextOrdinal } = nextFreeId(next);
+  const routing = readConveyorRouting(command.conveyorRouting);
   const building: Building = {
     id,
     type: command.buildingType,
@@ -178,6 +187,7 @@ function placeBuilding(
     ...(command.buildingType === 'extractor' ? { resource: command.resource ?? 'ore' } : {}),
     ...(command.buildingType === 'processor' ? { recipe: command.recipe ?? 'parts', output: [] } : {}),
     ...(command.buildingType === 'lift' ? { liftDirection: command.liftDirection ?? 'up' } : {}),
+    ...(routing && routing.mode !== 'straight' ? { conveyorRouting: routing } : {}),
     progress: 0,
     buffer: [],
     purchaseSource: price.source,
@@ -188,10 +198,11 @@ function placeBuilding(
   return ok(next);
 }
 
-function validConfiguration(type: Building['type'], value: { resource?: unknown; recipe?: unknown; liftDirection?: unknown }): boolean {
+function validConfiguration(type: Building['type'], value: { resource?: unknown; recipe?: unknown; liftDirection?: unknown; conveyorRouting?: unknown }): boolean {
   return (value.resource === undefined || (type === 'extractor' && isRawResource(value.resource)))
     && (value.recipe === undefined || (type === 'processor' && isRecipe(value.recipe)))
-    && (value.liftDirection === undefined || (type === 'lift' && (value.liftDirection === 'up' || value.liftDirection === 'down')));
+    && (value.liftDirection === undefined || (type === 'lift' && (value.liftDirection === 'up' || value.liftDirection === 'down')))
+    && (value.conveyorRouting === undefined || (type === 'conveyor' && !!readConveyorRouting(value.conveyorRouting)));
 }
 
 function rotateBuilding(

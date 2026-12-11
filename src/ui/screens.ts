@@ -100,6 +100,9 @@ const TEMPLATE = `
     </div>
 
     <div class="start-links">
+      <a id="campaign-link" class="link">Кампания «Промышленный рубеж»</a>
+      <a id="solo-campaign-link" class="link">Одиночная кампания</a>
+      <a id="training-campaign-link" class="link">Обучение кампании</a>
       <button id="btn-how" class="link">${uiStrings.howItWorks}</button>
       <button id="btn-settings-start" class="link">${uiStrings.settings}</button>
       <button id="btn-about" class="link">${uiStrings.about}</button>
@@ -745,6 +748,8 @@ export class Screens {
 
   setTutorial(step: number, complete: boolean): void {
     this.tutorial.hidden = false;
+    this.tutorialDots.hidden = false;
+    this.tutorial.querySelector('.eyebrow')!.textContent = uiStrings.tutorialTitle;
     const dots = this.tutorialDots.querySelectorAll<HTMLElement>('.tutorial__dot');
     dots.forEach((dot, index) => {
       dot.classList.toggle('is-done', index < step || complete);
@@ -754,6 +759,14 @@ export class Screens {
       ? uiStrings.tutorialDone
       : uiStrings.tutorial[Math.min(step, uiStrings.tutorial.length - 1)] ?? '';
     this.tutorial.setAttribute('aria-label', complete ? 'Обучение завершено' : `Первая линия: шаг ${step} из 4`);
+  }
+
+  setWorkshopObjective(title: string, detail: string): void {
+    this.tutorial.hidden = false;
+    this.tutorialDots.hidden = true;
+    this.tutorial.querySelector('.eyebrow')!.textContent = title;
+    this.tutorialText.textContent = detail;
+    this.tutorial.setAttribute('aria-label', title);
   }
 
   hideTutorial(): void {

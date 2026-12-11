@@ -1,0 +1,197 @@
+import { APP_BASE } from '../config';
+import { domainError, err, ok, type FactoryCommand } from '../core/types';
+import { FactoryEngine } from '../core/simulation';
+import { factoryId, type CampaignCommand, type CampaignView } from './model';
+import { starterObjective } from './factory';
+import { applyCampaignDelta, campaignCursorHeader, campaignSyncHeader, type CampaignSync } from './sync';
+import type { CampaignAccess, CampaignMode } from './access';
+import { campaignApiPath, httpsOrigin } from './endpoint';
+
+const externalApi = (import.meta.env.VITE_CAMPAIGN_API_ORIGIN as string | undefined)?.trim();
+const apiBase = externalApi ? httpsOrigin(externalApi) + campaignApiPath : APP_BASE + campaignApiPath.slice(1);
+const keyName = externalApi ? `room-factory-campaign-key:${apiBase}` : 'room-factory-campaign-key';
+let temporaryKey = '';
+
+export class CampaignRequestError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
+export function campaignKey(): string {
+  try {
+    return sessionStorage.getItem(keyName) ?? (externalApi ? undefined : localStorage.getItem(keyName)) ?? temporaryKey;
+  } catch {
+    return temporaryKey;
+  }
+}
+
+export function saveCampaignKey(key: string): void {
+  temporaryKey = key;
+  try {
+    sessionStorage.setItem(keyName, key);
+    if (externalApi) return;
+    if (key) localStorage.setItem(keyName, key);
+    else localStorage.removeItem(keyName);
+  } catch {
+    // The active page still holds the key when browser storage is disabled.
+  }
+}
+
+async function request<T>(path: string, method = 'GET', body?: unknown, key = campaignKey(), cursor?: string): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (cursor !== undefined) headers[campaignSyncHeader] = cursor;
+  const response = await fetch(apiBase + path, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: 'omit', redirect: 'error',
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    throw new CampaignRequestError(response.status, 'Для кампании нужен запущенный сервер Room Factory.');
+  }
+  const data = await response.json();
+  if (!response.ok) throw new CampaignRequestError(response.status, data.error ?? 'Не удалось выполнить запрос.');
+  const savedCursor = response.headers.get(campaignCursorHeader);
+  if (savedCursor && data?.player) cursors.set(data, savedCursor);
+  return data as T;
+}
+
+const cursors = new WeakMap<CampaignView, string>();
+
+async function syncCampaign(previous?: CampaignView, key?: string): Promise<CampaignView> {
+  const cursor = previous ? cursors.get(previous) : undefined;
+  const read = (since: string) => request<CampaignView | CampaignSync>('state', 'GET', undefined, key, since);
+  const response = await read(cursor ?? 'full');
+  if (!('kind' in response)) return response;
+  if (response.kind === 'snapshot') {
+    cursors.set(response.view, response.cursor);
+    return response.view;
+  }
+  if (previous && response.from === cursor) {
+    try {
+      const view = applyCampaignDelta(previous, response.changes);
+      cursors.set(view, response.cursor);
+      return view;
+    } catch {
+      // Fetch a fresh baseline when this cursor cannot be applied locally.
+    }
+  }
+  const snapshot = await read('full');
+  if (!('kind' in snapshot)) return snapshot;
+  if (snapshot.kind !== 'snapshot') throw new CampaignRequestError(502, 'Сервер не вернул полное состояние кампании.');
+  cursors.set(snapshot.view, snapshot.cursor);
+  return snapshot.view;
+}
+
+export const getCampaign = (key?: string) => syncCampaign(undefined, key);
+export const refreshCampaign = (previous: CampaignView) => syncCampaign(previous);
+export const campaignStatus = () => request<{ enabled: boolean }>('status', 'GET', undefined, '');
+export const join = (input: unknown) => request<{ key: string; view: CampaignView }>('join', 'POST', input, '');
+export const login = (input: { login: string; password: string }) => request<{ key: string; view: CampaignView }>('login', 'POST', input, '');
+export const campaignIdentity = () => request<{ login: string | null }>('identity');
+export const setCampaignCredentials = (input: { login: string; password: string }) => request<{ key: string; login: string }>('credentials', 'POST', input);
+export const logoutCampaign = () => request<{ loggedOut: boolean }>('logout', 'POST');
+export const sendCommand = (command: CampaignCommand) => request<CampaignView>('command', 'POST', command, undefined, 'full');
+export const multiplayerCampaign: CampaignAccess = {
+  mode: 'multiplayer',
+  read: previous => previous ? refreshCampaign(previous) : getCampaign(),
+  send: sendCommand,
+};
+
+export function isStaleCampaignView(previous: CampaignView, current: CampaignView): boolean {
+  const before = cursors.get(previous);
+  const after = cursors.get(current);
+  if (before && after && before.split('.')[0] !== after.split('.')[0]) return false;
+  const season = current.world?.season ?? 0;
+  const previousSeason = previous.world?.season ?? 0;
+  return (current.sequence ?? 0) < (previous.sequence ?? 0) || season < previousSeason || (season === previousSeason
+    && (current.player.revision < previous.player.revision || current.minute < previous.minute));
+}
+
+export function campaignUrl(mode: 'map' | 'factory' | 'solo', campaign: CampaignMode = 'multiplayer'): string {
+  const url = new URL(APP_BASE, location.origin);
+  if (mode !== 'solo') {
+    url.searchParams.set('campaign', campaign === 'multiplayer' ? mode : mode === 'map' ? campaign : `${campaign}-factory`);
+  }
+  return url.href;
+}
+
+export class CampaignFactoryEngine extends FactoryEngine {
+  private view: CampaignView;
+  private sending = false;
+  private reading = false;
+  private stopped = false;
+  private readonly timer: number;
+
+  constructor(view: CampaignView, private readonly access: CampaignAccess = multiplayerCampaign) {
+    super(view.player.factory);
+    this.view = view;
+    this.timer = window.setInterval(() => { void this.refresh(); }, 2500);
+  }
+
+  get policy() { return this.view.player.policy; }
+  get role() { return this.view.player.role; }
+  get starter() { return starterObjective(this.view.player); }
+  get ports() { return this.view.player.ports; }
+  get research() { return this.view.world?.technologies[this.view.player.faction] ?? []; }
+  get warehouse() { return this.view.warehouses.find(store => store.id === factoryId(this.view.player.id)); }
+  get ended() { return this.view.ended; }
+  get minute() { return this.view.minute; }
+  get pending() { return this.sending; }
+  get guidance() { return this.access.guidance?.(this.view); }
+
+  override step(): void {
+    // The campaign adapter advances production independently of rendering.
+  }
+
+  override dispatch(): ReturnType<FactoryEngine['dispatch']> {
+    return err(domainError('invalid-command', 'Команда кампании требует подтверждения сервера.'));
+  }
+
+  dispatchConfirmed(command: FactoryCommand): Promise<ReturnType<FactoryEngine['dispatch']>> {
+    return this.dispatchCampaign({ type: 'edit', revision: this.view.player.revision, command });
+  }
+
+  async dispatchCampaign(command: CampaignCommand): Promise<ReturnType<FactoryEngine['dispatch']>> {
+    if (this.view.ended) return err(domainError('invalid-command', 'Кампания завершена.'));
+    if (this.sending) return err(domainError('invalid-command', 'Предыдущая команда ещё выполняется.'));
+    this.sending = true;
+    try {
+      this.accept(await this.access.send(command));
+      return ok(undefined);
+    } catch (error) {
+      return err(domainError('invalid-command', error instanceof Error ? error.message : 'Ошибка команды.'));
+    } finally {
+      this.sending = false;
+      void this.refresh();
+    }
+  }
+
+  dispose(): void {
+    this.stopped = true;
+    window.clearInterval(this.timer);
+  }
+
+  private accept(view: CampaignView): void {
+    if (this.stopped || isStaleCampaignView(this.view, view)) return;
+    const updated = JSON.stringify(view.player.factory) !== JSON.stringify(this.view.player.factory)
+      || JSON.stringify(view.player.policy) !== JSON.stringify(this.view.player.policy)
+      || JSON.stringify(view.player.ports) !== JSON.stringify(this.view.player.ports)
+      || view.sequence !== this.view.sequence;
+    this.view = view;
+    if (updated) this.replaceState(view.player.factory);
+  }
+
+  private async refresh(): Promise<void> {
+    if (this.stopped || this.sending || this.reading || document.hidden) return;
+    this.reading = true;
+    try {
+      const view = await this.access.read(this.view);
+      if (!this.sending) this.accept(view);
+    } catch {
+      // A temporary connection failure does not invalidate the visible snapshot.
+    } finally {
+      this.reading = false;
+    }
+  }
+}
