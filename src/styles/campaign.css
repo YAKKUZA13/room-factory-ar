@@ -49,6 +49,9 @@
 .campaign-panel summary { cursor:pointer; padding:7px 0; font-weight:500 }
 .campaign-message { position:sticky; top:76px; z-index:6; margin:10px 0; padding:12px 16px; color:var(--light); background:var(--panel-solid); border:1px solid var(--line); border-left:3px solid var(--danger) }
 #campaign-login { max-width:860px; margin:clamp(26px,8vh,86px) auto }
+#campaign-auth-form .campaign-form { grid-template-columns:minmax(0,1fr); max-width:360px; align-items:start }
+#campaign-auth-form p { margin:0 }
+#campaign-auth-form button { justify-self:start }
 .campaign-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr)); align-items:end; gap:10px 12px; border-top:1px solid var(--line); padding-top:14px; margin:14px 0 0 }
 .campaign-form h3 { grid-column:1/-1 }
 .campaign-form label { display:grid; gap:5px; font-size:13px }
@@ -71,7 +74,6 @@
 .campaign-orders li,.campaign-events li { border-top:1px solid var(--line); padding:9px 0; font-size:13px }
 .campaign-events li { display:flex; gap:12px }
 .campaign-events time { white-space:nowrap; min-width:80px; color:var(--teal-bright); font:12px var(--font-mono) }
-.campaign #campaign-key { max-width:380px; margin:0 4px 7px 0 }
 .campaign-catalog { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(204px,100%),1fr)); gap:10px }
 .campaign-catalog article { padding:10px 12px }
 .campaign-catalog ol { padding-left:22px; font-size:12px }

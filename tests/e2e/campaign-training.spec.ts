@@ -19,17 +19,26 @@ test('registers the first account, finishes training and returns to the factory 
     const address = server.httpServer.address();
     if (!address || typeof address === 'string') throw new Error('Веб-сервер учебной кампании не запустился.');
     const root = `http://127.0.0.1:${address.port}/room-factory-ar/`;
-    const password = 'trained-workshop-test';
+    const password = '-trained-workshop-test-';
     await page.goto(`${root}?campaign=map`);
-    await page.getByText('Создать аккаунт', { exact: true }).click();
-    const registration = page.locator('#campaign-register');
+    const auth = page.locator('#campaign-login');
+    const signIn = auth.locator('#campaign-sign-in');
+    const registration = auth.locator('#campaign-register');
+    await expect(signIn).toBeVisible();
+    await expect(registration).toHaveCount(0);
+    await expect(auth.getByText('Войти со старым ключом')).toHaveCount(0);
+    await auth.getByRole('button', { name: 'Регистрация', exact: true }).click();
+    await expect(signIn).toHaveCount(0);
+    await auth.getByRole('button', { name: 'Вход', exact: true }).click();
+    await expect(registration).toHaveCount(0);
+    await auth.getByRole('button', { name: 'Регистрация', exact: true }).click();
     await registration.getByLabel('Логин', { exact: true }).fill('learner');
     await registration.getByLabel('Пароль', { exact: true }).fill(password);
     await registration.getByLabel('Повтори пароль', { exact: true }).fill('different-workshop-test');
     await registration.getByRole('button', { name: 'Зарегистрироваться', exact: true }).click();
     await expect(page.getByRole('status')).toContainText('Пароли не совпадают');
     await registration.getByLabel('Повтори пароль', { exact: true }).fill(password);
-    await registration.getByRole('button', { name: 'Зарегистрироваться', exact: true }).click();
+    await registration.getByLabel('Повтори пароль', { exact: true }).press('Enter');
     await expect(page.getByRole('link', { name: 'Пройти обучение', exact: true })).toBeVisible();
     await expect(page.locator('#campaign-join')).toBeHidden();
 
@@ -76,7 +85,6 @@ test('registers the first account, finishes training and returns to the factory 
       localStorage.removeItem('room-factory-campaign-key');
     });
     await page.reload();
-    const signIn = page.locator('#campaign-sign-in');
     await signIn.getByLabel('Логин', { exact: true }).fill('learner');
     await signIn.getByLabel('Пароль', { exact: true }).fill(password);
     await signIn.getByRole('button', { name: 'Войти', exact: true }).click();

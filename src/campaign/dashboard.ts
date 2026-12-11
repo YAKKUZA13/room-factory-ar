@@ -11,7 +11,7 @@ import { matchingProposal, requiresFactionVote } from './governance';
 import { mountFrontierMap, VEHICLE_STATUS } from './frontier-map';
 import { mapIcon } from './map-scene';
 import { campaignSetupRequired, newPasswordMinimum, passwordMaximum } from './auth';
-import { campaignIdentity, campaignKey, campaignStatus, campaignUrl, CampaignRequestError, getCampaign, isStaleCampaignView,
+import { campaignIdentity, campaignKey, campaignStatus, campaignUrl, CampaignRequestError, isStaleCampaignView,
   join, login, logoutCampaign, multiplayerCampaign, register, saveCampaignKey, setCampaignCredentials } from './client';
 import type { CampaignAccess, CampaignMode } from './access';
 import { ASSEMBLY, CAMPAIGN_MINUTES, CYCLE_MINUTES, FACTIONS, FACTION_NAMES, GOODS, MODULES, ROLES, ROLE_NAMES, SUPPLY, cargoSize, factoryId, hubId, isCampaignProduct, isGood, warehouseLoad, type CampaignCommand, type CampaignView, type Inventory, type Module } from './model';
@@ -44,6 +44,20 @@ function contributionCards(totals: ContributionTotals): string {
   </div>`;
 }
 
+function authForm(mode: 'sign-in' | 'register'): string {
+  const registering = mode === 'register';
+  return `<form id="campaign-${mode}" class="campaign-form">
+    <label>Логин<input name="login" required minlength="3" maxlength="32" autocomplete="username"></label>
+    <label>Пароль<input name="password" type="password" required maxlength="${passwordMaximum}"
+      ${registering ? `minlength="${newPasswordMinimum}" autocomplete="new-password" aria-describedby="campaign-password-hint"` : 'autocomplete="current-password"'}></label>
+    ${registering ? `
+      <label>Повтори пароль<input name="confirmPassword" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
+      <p id="campaign-password-hint">От ${newPasswordMinimum} символов. Дефисы разрешены.</p>
+    ` : ''}
+    <button type="submit" class="btn btn--primary">${registering ? 'Зарегистрироваться' : 'Войти'}</button>
+  </form>`;
+}
+
 function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
   root.className = 'campaign';
   root.innerHTML = `
@@ -62,28 +76,13 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
         </nav>
       </header>
       <p class="campaign-message" role="status" hidden></p>
-      <section id="campaign-login" class="campaign-panel" hidden>
-        <h2>Вход в кампанию</h2>
-        <form id="campaign-sign-in" class="campaign-form">
-          <label>Логин<input name="login" required minlength="3" maxlength="32" autocomplete="username"></label>
-          <label>Пароль<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>
-          <button class="btn btn--primary">Войти</button>
-        </form>
-        <details><summary>Создать аккаунт</summary>
-          <form id="campaign-register" class="campaign-form">
-            <label>Логин<input name="login" required minlength="3" maxlength="32" autocomplete="username"></label>
-            <label>Пароль<input name="password" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
-            <label>Повтори пароль<input name="confirmPassword" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
-            <p>От ${newPasswordMinimum} символов.</p>
-            <button class="btn btn--primary">Зарегистрироваться</button>
-          </form>
-        </details>
-        <details><summary>Войти со старым ключом</summary>
-          <form id="campaign-resume" class="campaign-form">
-            <label>Ключ игрока<input type="password" name="key" maxlength="43" required></label>
-            <button class="btn">Войти</button>
-          </form>
-        </details>
+      <section id="campaign-login" class="campaign-panel" aria-labelledby="campaign-auth-title" hidden>
+        <h2 id="campaign-auth-title">Вход в кампанию</h2>
+        <div class="campaign-row" role="group" aria-label="Режим авторизации">
+          <button type="button" class="btn btn--primary" data-auth-mode="sign-in" aria-pressed="true" aria-controls="campaign-auth-form">Вход</button>
+          <button type="button" class="btn" data-auth-mode="register" aria-pressed="false" aria-controls="campaign-auth-form">Регистрация</button>
+        </div>
+        <div id="campaign-auth-form">${authForm('sign-in')}</div>
       </section>
       <section id="campaign-setup" class="campaign-panel" hidden>
         <h2>Настройка завода</h2>
@@ -154,8 +153,6 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
         <details class="campaign-panel" ${mode === 'multiplayer' ? 'data-campaign-page="journal"' : 'hidden'}><summary>Аккаунт</summary>
           <p id="campaign-identity" role="status"></p>
           <div id="campaign-legacy-identity" hidden>
-            <input id="campaign-key" type="password" readonly aria-label="Старый ключ игрока">
-            <button class="btn" data-command="reveal">Показать старый ключ</button>
             <form id="campaign-credentials" class="campaign-form">
               <label>Логин<input name="login" required minlength="3" maxlength="32" autocomplete="username"></label>
               <label>Пароль<input name="password" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
@@ -194,9 +191,6 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
   function showIdentity(loginName: string | null): void {
     find('#campaign-identity').textContent = loginName ? `Логин · ${loginName}` : 'Настройте вход по логину и паролю для своего завода.';
     find('#campaign-legacy-identity').hidden = loginName !== null;
-    const keyInput = find<HTMLInputElement>('#campaign-key');
-    keyInput.value = loginName ? '' : campaignKey();
-    keyInput.type = 'password';
   }
 
   async function loadIdentity(): Promise<void> {
@@ -487,16 +481,6 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
           void loadIdentity();
         });
         break;
-      case 'campaign-resume':
-        void run(async () => {
-          const key = str('key').trim();
-          const view = await getCampaign(key);
-          saveCampaignKey(key);
-          show(view);
-          form.reset();
-          void loadIdentity();
-        });
-        break;
       case 'campaign-credentials':
         void run(async () => {
           if (str('password') !== str('confirmPassword')) throw new Error('Пароли не совпадают.');
@@ -514,6 +498,21 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
       case 'campaign-lithium': void command({ type: 'lithium', quantity: num('quantity') }); break;
     }
   });
+
+  const authChoices = find('#campaign-login').querySelectorAll<HTMLButtonElement>('[data-auth-mode]');
+  for (const choice of authChoices) {
+    choice.addEventListener('click', () => {
+      if (busy || choice.getAttribute('aria-pressed') === 'true') return;
+      const registering = choice.dataset.authMode === 'register';
+      for (const option of authChoices) {
+        option.setAttribute('aria-pressed', String(option === choice));
+        option.classList.toggle('btn--primary', option === choice);
+      }
+      find('#campaign-auth-title').textContent = registering ? 'Регистрация' : 'Вход в кампанию';
+      find('#campaign-auth-form').innerHTML = authForm(registering ? 'register' : 'sign-in');
+      message('');
+    });
+  }
 
   root.addEventListener('click', event => {
     const orderLink = (event.target as HTMLElement).closest<HTMLElement>('[data-order-supplier]');
@@ -538,12 +537,6 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
       case 'claim-salvage': void command({ type: 'world', command: { action: 'claim-salvage' } }); break;
       case 'track': location.hash = 'territory'; frontier.openLogistics(id); break;
       case 'module': void command({ type: 'module', module: id as Module }); break;
-      case 'reveal': {
-        const key = find<HTMLInputElement>('#campaign-key');
-        key.type = key.type === 'password' ? 'text' : 'password';
-        button.textContent = key.type === 'password' ? 'Показать старый ключ' : 'Скрыть старый ключ';
-        break;
-      }
       case 'logout':
         void run(async () => {
           try {
