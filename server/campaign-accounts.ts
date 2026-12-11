@@ -1,10 +1,12 @@
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { passwordMaximum } from '../src/campaign/auth';
 
 export interface CampaignAccount {
   id: string;
   login: string;
   salt: string;
   hash: string;
+  kdf?: 'scrypt-v2';
 }
 
 export interface CampaignSession {
@@ -21,12 +23,12 @@ export function normalizeLogin(value: unknown): string | undefined {
 }
 
 export function validPassword(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 10 && value.length <= 128;
+  return typeof value === 'string' && value.length >= 10 && value.length <= passwordMaximum;
 }
 
-function hashPassword(password: string, salt: string): Promise<Buffer> {
+function hashPassword(password: string, salt: string, legacy = false): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    scrypt(password, Buffer.from(salt, 'base64url'), 32, { N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }, (error, key) => {
+    scrypt(password, Buffer.from(salt, 'base64url'), 32, { N: 32_768, r: 8, p: legacy ? 1 : 3, maxmem: 64 * 1024 * 1024 }, (error, key) => {
       if (error) reject(error);
       else resolve(key);
     });
@@ -36,14 +38,14 @@ function hashPassword(password: string, salt: string): Promise<Buffer> {
 export async function makeAccount(id: string, login: string, password: string): Promise<CampaignAccount> {
   const salt = randomBytes(24).toString('base64url');
   const hash = (await hashPassword(password, salt)).toString('base64url');
-  return { id, login, salt, hash };
+  return { id, login, salt, hash, kdf: 'scrypt-v2' };
 }
 
 const dummySalt = randomBytes(24).toString('base64url');
 const dummyHash = randomBytes(32);
 
 export async function checkPassword(account: CampaignAccount | undefined, password: string): Promise<boolean> {
-  const actual = await hashPassword(password, account?.salt ?? dummySalt);
+  const actual = await hashPassword(password, account?.salt ?? dummySalt, !!account && !account.kdf);
   const expected = account ? Buffer.from(account.hash, 'base64url') : dummyHash;
   return expected.length === actual.length && timingSafeEqual(expected, actual) && !!account;
 }

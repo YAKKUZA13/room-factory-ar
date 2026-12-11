@@ -8,14 +8,13 @@ const methods = ['GET', 'POST'];
 
 interface ApiOptions {
   file: string;
-  invite: string;
   minuteMs: number;
   webOrigin: string;
 }
 
 export function createCampaignHttpServer(options: ApiOptions) {
   const allowedOrigin = httpsOrigin(options.webOrigin);
-  const campaign = openCampaign(options.file, options.minuteMs, options.invite, true);
+  const campaign = openCampaign(options.file, options.minuteMs, true);
   const server = createServer({ headersTimeout: 10_000, requestTimeout: 15_000 }, (req, res) => {
     const path = req.url?.split('?', 1)[0] ?? '';
     if (!path.startsWith(campaignApiPath)) {

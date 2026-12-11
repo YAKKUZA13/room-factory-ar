@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
@@ -15,6 +15,7 @@ import { campaignCursorHeader, campaignSyncHeader, diffCampaignView, type Campai
 import { checkPassword, makeAccount, newSession, normalizeLogin, validPassword, type CampaignAccount, type CampaignSession } from './campaign-accounts';
 import { parseCampaignCommand, record } from './campaign-validation';
 import { verifyTrainingProof } from '../src/campaign/training';
+import { campaignSetupRequired, newPasswordMinimum, passwordMaximum } from '../src/campaign/auth';
 
 interface Save {
   campaign: CampaignState;
@@ -25,7 +26,7 @@ interface Save {
 }
 
 class HttpError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string) { super(message); }
 }
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -55,7 +56,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-export function openCampaign(file: string, minuteMs: number, invite: string, trustLoopbackProxy = false) {
+export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy = false) {
   function requestAddress(req: IncomingMessage): string {
     const peer = req.socket.remoteAddress;
     const real = req.headers['x-real-ip'];
@@ -68,11 +69,11 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
   if (saved.campaign.version !== 1 || saved.minuteMs !== minuteMs) {
     throw new Error('Файл кампании использует другую версию или длительность минуты.');
   }
-  const inviteHash = Buffer.from(digest(invite), 'hex');
   const bootId = randomBytes(12).toString('base64url');
   const snapshots = new Map<string, Map<string, CampaignView>>();
   const pendingActivity = new Map<string, number>();
   const attempts = new Map<string, { count: number; until: number }>();
+  let runningPasswordJobs = 0;
   if (!saved.campaign.world) {
     prepareWorld(saved.campaign);
     startMaterials(saved.campaign);
@@ -193,9 +194,33 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
   function readCredentials(input: Record<string, unknown>): { login: string; password: string } {
     const login = normalizeLogin(input.login);
     if (!login || !validPassword(input.password)) {
-      throw new HttpError(400, 'Введите логин из 3–32 букв, цифр, точек, дефисов или подчёркиваний и пароль из 10–128 знаков.');
+      throw new HttpError(400, 'Проверьте логин и пароль. Логин должен содержать от 3 до 32 букв, цифр, точек, дефисов или подчёркиваний.');
     }
     return { login, password: input.password };
+  }
+
+  function readNewCredentials(input: Record<string, unknown>) {
+    if (!validPassword(input.password) || input.password.length < newPasswordMinimum) {
+      throw new HttpError(400, `Пароль должен содержать от ${newPasswordMinimum} до ${passwordMaximum} символов.`);
+    }
+    if (input.confirmPassword !== input.password) throw new HttpError(400, 'Пароли не совпадают.');
+    return readCredentials(input);
+  }
+
+  async function passwordJob<T>(job: () => Promise<T>): Promise<T> {
+    if (runningPasswordJobs >= 2) throw new HttpError(429, 'Сейчас слишком много запросов входа. Попробуйте через несколько секунд.');
+    runningPasswordJobs++;
+    try {
+      return await job();
+    } finally {
+      runningPasswordJobs--;
+    }
+  }
+
+  function requirePlayer(state: CampaignState, id: string): Player {
+    const player = state.players.find(member => member.id === id);
+    if (!player) throw new HttpError(409, 'Завершите обучение и выберите фракцию.', campaignSetupRequired);
+    return player;
   }
 
   async function handle(path: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -205,36 +230,20 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
         respond(res, 200, { enabled: true, trainingRequired: true });
         return;
       }
-      if (path === '/join' && req.method === 'POST') {
-        const input = record(await readBody(req));
-        const name = typeof input.name === 'string' ? input.name.trim() : '';
-        const faction = FACTIONS.find(value => value === input.faction);
-        const role = ROLES.find(value => value === input.role);
-        if (typeof input.invite !== 'string' || !timingSafeEqual(inviteHash, Buffer.from(digest(input.invite), 'hex'))) {
-          throw new HttpError(403, 'Неверный код приглашения.');
-        }
-        if (!name || name.length > 32 || /[\p{Cc}]/u.test(name) || !faction || !role) {
-          throw new HttpError(400, 'Выберите фракцию и специализацию и введите имя до 32 символов.');
-        }
-        const { login, password } = readCredentials(input);
+      if (path === '/register' && req.method === 'POST') {
+        countAttempt(`register:${requestAddress(req)}`, now, 10);
+        const { login, password } = readNewCredentials(record(await readBody(req)));
         const id = randomBytes(8).toString('hex');
         if (saved.accounts?.some(account => account.login === login)) throw new HttpError(409, 'Этот логин уже занят.');
-        countAttempt(`register:${requestAddress(req)}`, now, 64);
-        if (!verifyTrainingProof(input.training, parseCampaignCommand)) {
-          throw new HttpError(403, 'Сначала соберите учебную линию и выполните контракт. Затем вернитесь к регистрации.');
-        }
-        const account = await makeAccount(id, login, password);
+        const account = await passwordJob(() => makeAccount(id, login, password));
         const registeredAt = Date.now();
-        tick(registeredAt);
         const draft = makeDraft();
         const accounts = draft.accounts ??= [];
         if (accounts.some(existing => existing.login === login)) throw new HttpError(409, 'Этот логин уже занят.');
-        const player = joinCampaign(draft.campaign, id, name, faction, role);
-        player.lastActiveMinute = draft.campaign.minute;
         const key = issueSession(draft, id, registeredAt);
         accounts.push(account);
         commit(draft);
-        respond(res, 201, { key, view: campaignView(draft.campaign, player, minuteMs) });
+        respond(res, 201, { key });
         return;
       }
       if (path === '/login' && req.method === 'POST') {
@@ -243,21 +252,28 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
         countAttempt(`address:${address}`, now, 80);
         countAttempt(`login:${address}:${login}`, now, 10);
         const account = saved.accounts?.find(entry => entry.login === login);
-        if (!await checkPassword(account, password) || !account) throw new HttpError(401, 'Неверный логин или пароль.');
+        const upgrade = await passwordJob(async () => {
+          if (!await checkPassword(account, password) || !account) throw new HttpError(401, 'Неверный логин или пароль.');
+          return account.kdf ? undefined : makeAccount(account.id, account.login, password);
+        });
+        if (!account) throw new HttpError(401, 'Неверный логин или пароль.');
         const loggedAt = Date.now();
         tick(loggedAt);
         rememberActivity(account.id, loggedAt);
         const draft = makeDraft();
         const player = draft.campaign.players.find(member => member.id === account.id);
-        if (!player) throw new HttpError(401, 'Место в кампании не найдено.');
-        const key = issueSession(draft, player.id, loggedAt);
+        if (upgrade) {
+          const current = draft.accounts?.find(entry => entry.id === account.id && !entry.kdf);
+          if (current) Object.assign(current, upgrade);
+        }
+        const key = issueSession(draft, account.id, loggedAt);
         commit(draft);
         attempts.delete(`login:${address}:${login}`);
-        respond(res, 200, { key, view: campaignView(draft.campaign, player, minuteMs) });
+        respond(res, 200, { key, view: player ? campaignView(draft.campaign, player, minuteMs) : null });
         return;
       }
       if (!(req.method === 'GET' && (path === '/state' || path === '/identity')
-        || req.method === 'POST' && (path === '/command' || path === '/credentials' || path === '/logout'))) {
+        || req.method === 'POST' && (path === '/join' || path === '/command' || path === '/credentials' || path === '/logout'))) {
         throw new HttpError(404, 'Запрос не найден.');
       }
       const auth = req.headers.authorization;
@@ -265,6 +281,32 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
       const token = key && digest(key);
       const id = token && playerForSession(token, now);
       if (!token || !id) throw new HttpError(401, 'Войдите в кампанию.');
+      if (path === '/join') {
+        if (!saved.accounts?.some(account => account.id === id)) throw new HttpError(401, 'Войдите в аккаунт кампании.');
+        if (saved.campaign.players.some(player => player.id === id)) throw new HttpError(409, 'Вы уже участвуете в кампании.');
+        countAttempt(`join:${requestAddress(req)}`, now, 20);
+        countAttempt(`join-account:${id}`, now, 10);
+        const input = record(await readBody(req));
+        const name = typeof input.name === 'string' ? input.name.trim() : '';
+        const faction = FACTIONS.find(value => value === input.faction);
+        const role = ROLES.find(value => value === input.role);
+        if (!name || name.length > 32 || /[\p{Cc}]/u.test(name) || !faction || !role) {
+          throw new HttpError(400, 'Выберите фракцию и специализацию и введите имя до 32 символов.');
+        }
+        const joinedAt = Date.now();
+        if (playerForSession(token, joinedAt) !== id) throw new HttpError(401, 'Войдите в кампанию.');
+        if (saved.campaign.players.some(player => player.id === id)) throw new HttpError(409, 'Вы уже участвуете в кампании.');
+        if (!verifyTrainingProof(input.training, parseCampaignCommand)) {
+          throw new HttpError(403, 'Сначала завершите обучение кампании.');
+        }
+        tick(joinedAt);
+        const draft = makeDraft();
+        const player = joinCampaign(draft.campaign, id, name, faction, role);
+        player.lastActiveMinute = draft.campaign.minute;
+        commit(draft);
+        respond(res, 201, campaignView(draft.campaign, player, minuteMs));
+        return;
+      }
       if (path === '/identity') {
         respond(res, 200, { login: saved.accounts?.find(account => account.id === id)?.login ?? null });
         return;
@@ -281,10 +323,10 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
       }
       if (path === '/credentials') {
         if (saved.accounts?.some(account => account.id === id)) throw new HttpError(409, 'Логин для этого завода уже настроен.');
-        const { login, password } = readCredentials(record(await readBody(req)));
+        const { login, password } = readNewCredentials(record(await readBody(req)));
         if (saved.accounts?.some(account => account.login === login)) throw new HttpError(409, 'Этот логин уже занят.');
         countAttempt(`credentials:${id}`, now, 10);
-        const account = await makeAccount(id, login, password);
+        const account = await passwordJob(() => makeAccount(id, login, password));
         const updatedAt = Date.now();
         if (playerForSession(token, updatedAt) !== id) throw new HttpError(401, 'Войдите в кампанию.');
         const draft = makeDraft();
@@ -299,12 +341,12 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
       }
       if (path === '/state') {
         tick(now);
-        const player = saved.campaign.players.find(member => member.id === id);
-        if (!player) throw new HttpError(401, 'Место в кампании не найдено.');
+        const player = requirePlayer(saved.campaign, id);
         rememberActivity(id, now);
         respondView(req, res, player);
         return;
       }
+      requirePlayer(saved.campaign, id);
       const command = parseCampaignCommand(await readBody(req));
       const commandAt = Date.now();
       if (playerForSession(token, commandAt) !== id) throw new HttpError(401, 'Войдите в кампанию.');
@@ -322,7 +364,7 @@ export function openCampaign(file: string, minuteMs: number, invite: string, tru
       respondView(req, res, draft.campaign.players.find(member => member.id === id)!);
     } catch (error) {
       if (error instanceof CampaignError || error instanceof GovernanceError || error instanceof HttpError) {
-        respond(res, error instanceof HttpError ? error.status : 400, { error: error.message });
+        respond(res, error instanceof HttpError ? error.status : 400, { error: error.message, code: error instanceof HttpError ? error.code : undefined });
       } else {
         console.error('[campaign]', error);
         respond(res, 500, { error: 'Ошибка сервера кампании.' });
@@ -357,18 +399,15 @@ export function campaignServer(base: string): Plugin {
     httpServer: import('node:events').EventEmitter | null,
   ): void {
     const prefix = base + 'api/campaign';
-    const invite = process.env.ROOM_FACTORY_INVITE?.trim();
-    if (invite && invite.length < 8) throw new Error('ROOM_FACTORY_INVITE должен содержать минимум 8 символов.');
+    const file = process.env.ROOM_FACTORY_CAMPAIGN_FILE?.trim();
     const minuteMs = Number(process.env.ROOM_FACTORY_MINUTE_MS ?? 60_000);
     if (!Number.isSafeInteger(minuteMs) || minuteMs < 250 || minuteMs > 60_000) {
       throw new Error('ROOM_FACTORY_MINUTE_MS допускает 250–60000 мс.');
     }
-    const campaign = invite
-      ? openCampaign(resolve(process.env.ROOM_FACTORY_CAMPAIGN_FILE ?? '.room-factory/campaign.json'), minuteMs, invite)
-      : null;
+    const campaign = file ? openCampaign(resolve(file), minuteMs) : null;
     middlewares.use(prefix, (req, res) => {
       if (!campaign) {
-        respond(res, 503, { error: 'Сервер кампании выключен. Для запуска нужен код приглашения на сервере.' });
+        respond(res, 503, { error: 'Сервер кампании выключен.' });
         return;
       }
       void campaign.handle(new URL(req.url ?? '/', 'http://localhost').pathname, req, res);

@@ -13,7 +13,7 @@ const keyName = externalApi ? `room-factory-campaign-key:${apiBase}` : 'room-fac
 let temporaryKey = '';
 
 export class CampaignRequestError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: string) { super(message); }
 }
 
 export function campaignKey(): string {
@@ -50,7 +50,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, key = ca
     throw new CampaignRequestError(response.status, 'Для кампании нужен запущенный сервер Room Factory.');
   }
   const data = await response.json();
-  if (!response.ok) throw new CampaignRequestError(response.status, data.error ?? 'Не удалось выполнить запрос.');
+  if (!response.ok) throw new CampaignRequestError(response.status, data.error ?? 'Не удалось выполнить запрос.', data.code);
   const savedCursor = response.headers.get(campaignCursorHeader);
   if (savedCursor && data?.player) cursors.set(data, savedCursor);
   return data as T;
@@ -86,10 +86,13 @@ async function syncCampaign(previous?: CampaignView, key?: string): Promise<Camp
 export const getCampaign = (key?: string) => syncCampaign(undefined, key);
 export const refreshCampaign = (previous: CampaignView) => syncCampaign(previous);
 export const campaignStatus = () => request<{ enabled: boolean }>('status', 'GET', undefined, '');
-export const join = (input: unknown) => request<{ key: string; view: CampaignView }>('join', 'POST', input, '');
-export const login = (input: { login: string; password: string }) => request<{ key: string; view: CampaignView }>('login', 'POST', input, '');
+export const register = (input: { login: string; password: string; confirmPassword: string }) =>
+  request<{ key: string }>('register', 'POST', input, '');
+export const join = (input: unknown) => request<CampaignView>('join', 'POST', input);
+export const login = (input: { login: string; password: string }) => request<{ key: string; view: CampaignView | null }>('login', 'POST', input, '');
 export const campaignIdentity = () => request<{ login: string | null }>('identity');
-export const setCampaignCredentials = (input: { login: string; password: string }) => request<{ key: string; login: string }>('credentials', 'POST', input);
+export const setCampaignCredentials = (input: { login: string; password: string; confirmPassword: string }) =>
+  request<{ key: string; login: string }>('credentials', 'POST', input);
 export const logoutCampaign = () => request<{ loggedOut: boolean }>('logout', 'POST');
 export const sendCommand = (command: CampaignCommand) => request<CampaignView>('command', 'POST', command, undefined, 'full');
 export const multiplayerCampaign: CampaignAccess = {

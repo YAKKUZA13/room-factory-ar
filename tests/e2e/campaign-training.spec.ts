@@ -6,11 +6,11 @@ import { preview } from 'vite';
 import { trainingOrderId } from '../../src/campaign/training';
 import { clickCell, selectTool, waitForBuildings } from './helpers';
 
-test('builds a training line, delivers the order and unlocks actual campaign registration', async ({ page, isMobile }) => {
+test('registers the first account, finishes training and returns to the factory after signing in', async ({ page, isMobile }) => {
   test.skip(isMobile, 'One complete workshop and registration scenario is sufficient.');
   test.setTimeout(75_000);
   const folder = await mkdtemp(join(tmpdir(), 'room-factory-training-'));
-  const env = { ROOM_FACTORY_INVITE: 'training-browser-test', ROOM_FACTORY_CAMPAIGN_FILE: join(folder, 'save.json') };
+  const env = { ROOM_FACTORY_CAMPAIGN_FILE: join(folder, 'save.json') };
   const previous = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
   Object.assign(process.env, env);
   let server: Awaited<ReturnType<typeof preview>> | undefined;
@@ -19,6 +19,20 @@ test('builds a training line, delivers the order and unlocks actual campaign reg
     const address = server.httpServer.address();
     if (!address || typeof address === 'string') throw new Error('Веб-сервер учебной кампании не запустился.');
     const root = `http://127.0.0.1:${address.port}/room-factory-ar/`;
+    const password = 'trained-workshop-test';
+    await page.goto(`${root}?campaign=map`);
+    await page.getByText('Создать аккаунт', { exact: true }).click();
+    const registration = page.locator('#campaign-register');
+    await registration.getByLabel('Логин', { exact: true }).fill('learner');
+    await registration.getByLabel('Пароль', { exact: true }).fill(password);
+    await registration.getByLabel('Повтори пароль', { exact: true }).fill('different-workshop-test');
+    await registration.getByRole('button', { name: 'Зарегистрироваться', exact: true }).click();
+    await expect(page.getByRole('status')).toContainText('Пароли не совпадают');
+    await registration.getByLabel('Повтори пароль', { exact: true }).fill(password);
+    await registration.getByRole('button', { name: 'Зарегистрироваться', exact: true }).click();
+    await expect(page.getByRole('link', { name: 'Пройти обучение', exact: true })).toBeVisible();
+    await expect(page.locator('#campaign-join')).toBeHidden();
+
     await page.goto(`${root}?campaign=training-factory&mode=3d&debug=1`);
     await expect(page.getByTestId('floor-current')).toHaveText('01');
     await selectTool(page, 'generator');
@@ -53,13 +67,19 @@ test('builds a training line, delivers the order and unlocks actual campaign reg
     await expect(guide.getByRole('heading', { name: 'Обучение пройдено' })).toBeVisible({ timeout: 28_000 });
 
     await guide.getByRole('link', { name: 'Перейти в сетевую кампанию' }).click();
-    await page.getByText('Получить завод по приглашению', { exact: true }).click();
-    const registration = page.locator('#campaign-join');
-    await registration.getByLabel('Имя', { exact: true }).fill('Новый технолог');
-    await registration.getByLabel('Логин', { exact: true }).fill('learner');
-    await registration.getByLabel('Пароль', { exact: true }).fill('trained-workshop-test');
-    await registration.getByLabel('Код приглашения', { exact: true }).fill(env.ROOM_FACTORY_INVITE);
-    await registration.getByRole('button', { name: 'Получить завод', exact: true }).click();
+    const factory = page.locator('#campaign-join');
+    await factory.getByLabel('Имя', { exact: true }).fill('Новый технолог');
+    await factory.getByRole('button', { name: 'Получить завод', exact: true }).click();
+    await expect(page.locator('.frontier-player')).toContainText('Новый технолог');
+    await page.evaluate(() => {
+      sessionStorage.removeItem('room-factory-campaign-key');
+      localStorage.removeItem('room-factory-campaign-key');
+    });
+    await page.reload();
+    const signIn = page.locator('#campaign-sign-in');
+    await signIn.getByLabel('Логин', { exact: true }).fill('learner');
+    await signIn.getByLabel('Пароль', { exact: true }).fill(password);
+    await signIn.getByRole('button', { name: 'Войти', exact: true }).click();
     await expect(page.locator('.frontier-player')).toContainText('Новый технолог');
   } finally {
     if (server) await new Promise<void>((resolve, reject) => server!.httpServer.close(error => error ? reject(error) : resolve()));

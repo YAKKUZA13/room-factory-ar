@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,6 @@ import { applyCampaignDelta, campaignCursorHeader, campaignSyncHeader, type Camp
 import type { CampaignView } from '../../src/campaign/model';
 import { completedTrainingFixture, trainingWithLine } from '../training-fixture';
 
-const invite = 'session-fixture-invitation';
 const password = 'Ремонтный-ключ-2026';
 let folder: string | undefined;
 let server: ViteDevServer | undefined;
@@ -19,7 +18,6 @@ async function prepareSave(): Promise<string> {
   folder = await mkdtemp(join(tmpdir(), 'room-factory-session-'));
   const file = join(folder, 'campaign.json');
   vi.stubEnv('ROOM_FACTORY_CAMPAIGN_FILE', file);
-  vi.stubEnv('ROOM_FACTORY_INVITE', invite);
   vi.stubEnv('ROOM_FACTORY_MINUTE_MS', '60000');
   return file;
 }
@@ -50,22 +48,39 @@ afterEach(async () => {
 });
 
 describe('campaign sessions and synchronization', () => {
-  it('uses login and password without storing credentials in plaintext and revokes sessions on logout', async () => {
+  it('registers the first account before training, admits it afterwards and stores only salted hashes', async () => {
     const file = await prepareSave();
     const request = await listen();
-    const registration = { invite, name: 'Энергетик', faction: 'foundry', role: 'battery' };
-    expect((await request('join', undefined, registration)).status).toBe(400);
-    const identity = { ...registration, login: 'Энергетик', password };
-    expect((await request('join', undefined, identity)).status).toBe(403);
-    expect((await request('join', undefined, { ...identity, training: { completed: true } })).status).toBe(403);
-    expect((await request('join', undefined, { ...identity, training: trainingWithLine().proof() })).status).toBe(403);
-    const joined = await request('join', undefined, { ...identity, training: completedTrainingFixture() });
+    const identity = { login: 'Энергетик', password };
+    expect((await request('register', undefined, identity)).status).toBe(400);
+    expect((await request('register', undefined, { ...identity, confirmPassword: 'Совсем-другой-пароль' })).status).toBe(400);
+    const registered = await request('register', undefined, { ...identity, confirmPassword: password });
+    expect(registered.status).toBe(201);
+    const { key } = await registered.json() as { key: string };
+    expect((await request('state', key)).status).toBe(409);
+    expect((await request('command', key, { type: 'start' })).status).toBe(409);
+    const pending = await request('login', undefined, identity);
+    expect(pending.status).toBe(200);
+    expect((await pending.json()).view).toBeNull();
+    const factory = { name: 'Энергетик', faction: 'foundry', role: 'battery' };
+    expect((await request('join', undefined, factory)).status).toBe(401);
+    expect((await request('join', key, { ...factory, training: { completed: true } })).status).toBe(403);
+    expect((await request('join', key, { ...factory, training: trainingWithLine().proof() })).status).toBe(403);
+    const joined = await request('join', key, { ...factory, training: completedTrainingFixture() });
     expect(joined.status).toBe(201);
-    const { key, view } = await joined.json() as { key: string; view: CampaignView };
+    const view = await joined.json() as CampaignView;
+    expect(view.host).toBe(view.player.id);
+    expect((await request('join', key, factory)).status).toBe(409);
     expect(await (await request('identity', key)).json()).toEqual({ login: 'энергетик' });
     const saved = await readFile(file, 'utf8');
     expect(saved).not.toContain(password);
     expect(saved).not.toContain(key);
+    const second = await request('register', undefined, { login: 'second', password, confirmPassword: password });
+    expect(second.status).toBe(201);
+    const { accounts } = JSON.parse(await readFile(file, 'utf8'));
+    expect(accounts[0]).toMatchObject({ kdf: 'scrypt-v2', salt: expect.any(String), hash: expect.any(String) });
+    expect(accounts[0].salt).not.toBe(accounts[1].salt);
+    expect(accounts[0].hash).not.toBe(accounts[1].hash);
     expect((await request('login', undefined, { login: 'энергетик', password: 'Чужой-пароль' })).status).toBe(401);
     const entered = await request('login', undefined, { login: 'ЭНЕРГЕТИК', password });
     expect(entered.status).toBe(200);
@@ -86,7 +101,7 @@ describe('campaign sessions and synchronization', () => {
     await writeFile(file, JSON.stringify({ campaign, minuteMs: 60_000, keys: { [digest]: player.id } }));
     const request = await listen();
     expect(await (await request('identity', legacy)).json()).toEqual({ login: null });
-    const claim = await request('credentials', legacy, { login: 'old-factory', password });
+    const claim = await request('credentials', legacy, { login: 'old-factory', password, confirmPassword: password });
     expect(claim.status).toBe(200);
     expect((await request('state', legacy)).status).toBe(401);
     expect((await request('state', (await claim.json()).key)).status).toBe(200);
@@ -94,18 +109,41 @@ describe('campaign sessions and synchronization', () => {
     expect(restored.view.player.id).toBe(player.id);
   });
 
+  it('upgrades an existing password hash when its owner signs in', async () => {
+    const file = await prepareSave();
+    const campaign = createCampaign();
+    const player = joinCampaign(campaign, 'old', 'Старый завод', 'foundry', 'airframe');
+    const oldPassword = 'old-pass-11';
+    const salt = randomBytes(24);
+    const hash = scryptSync(oldPassword, salt, 32, { N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    await writeFile(file, JSON.stringify({ campaign, minuteMs: 60_000, keys: {},
+      accounts: [{ id: player.id, login: 'old-account', salt: salt.toString('base64url'), hash: hash.toString('base64url') }] }));
+    const request = await listen();
+    const response = await request('login', undefined, { login: 'old-account', password: oldPassword });
+    expect(response.status).toBe(200);
+    expect((await response.json()).view.player.id).toBe(player.id);
+    const { accounts } = JSON.parse(await readFile(file, 'utf8'));
+    expect(accounts[0].kdf).toBe('scrypt-v2');
+    expect(accounts[0].salt).not.toBe(salt.toString('base64url'));
+    expect((await request('login', undefined, { login: 'old-account', password: oldPassword })).status).toBe(200);
+  });
+
   it('sends changes relative to a private view and returns a snapshot after a restart', async () => {
     await prepareSave();
     const request = await listen();
     const training = completedTrainingFixture();
-    const foundry = await (await request('join', undefined, { invite, name: 'Первый завод', faction: 'foundry', role: 'airframe', login: 'first', password, training })).json();
-    const relay = await (await request('join', undefined, { invite, name: 'Второй завод', faction: 'relay', role: 'battery', login: 'second', password, training })).json();
+    const foundry = await (await request('register', undefined, { login: 'first', password, confirmPassword: password })).json();
+    const relay = await (await request('register', undefined, { login: 'second', password, confirmPassword: password })).json();
+    expect((await request('join', foundry.key, { name: 'Первый завод', faction: 'foundry', role: 'airframe', training })).status).toBe(201);
+    const relayJoin = await request('join', relay.key, { name: 'Второй завод', faction: 'relay', role: 'battery', training });
+    expect(relayJoin.status).toBe(201);
+    const relayView: CampaignView = await relayJoin.json();
     const initial: CampaignSync = await (await request('state', foundry.key, undefined, 'full')).json();
     if (initial.kind !== 'snapshot') throw new Error('Ожидался полный снимок.');
     const unchanged: CampaignSync = await (await request('state', foundry.key, undefined, initial.cursor)).json();
     expect(unchanged).toEqual({ kind: 'delta', from: initial.cursor, cursor: initial.cursor, changes: [] });
     const rival: CampaignSync = await (await request('state', relay.key, undefined, initial.cursor)).json();
-    expect(rival).toMatchObject({ kind: 'snapshot', view: { player: { id: relay.view.player.id } } });
+    expect(rival).toMatchObject({ kind: 'snapshot', view: { player: { id: relayView.player.id } } });
 
     const changed = await request('command', foundry.key, { type: 'edit', revision: initial.view.player.revision,
       command: { type: 'pause', paused: true } }, 'full');

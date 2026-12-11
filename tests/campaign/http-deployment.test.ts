@@ -11,8 +11,7 @@ import { completedTrainingFixture } from '../training-fixture';
 it('serves Pages requests with explicit CORS, registration and authenticated campaign deltas', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'room-factory-http-'));
   const origin = 'https://player.example';
-  const invite = 'deployment-test-invite-1234';
-  const api = createCampaignHttpServer({ file: join(directory, 'campaign.json'), invite, minuteMs: 60_000, webOrigin: origin });
+  const api = createCampaignHttpServer({ file: join(directory, 'campaign.json'), minuteMs: 60_000, webOrigin: origin });
   try {
     api.listen(0, '127.0.0.1');
     await once(api, 'listening');
@@ -39,13 +38,17 @@ it('serves Pages requests with explicit CORS, registration and authenticated cam
     expect(unauthorized.status).toBe(401);
     expect(unauthorized.headers.get('access-control-allow-origin')).toBe(origin);
 
-    const joined = await request('join', { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invite, name: 'Механик', faction: 'foundry', role: 'airframe', login: 'mechanic',
-        password: 'campaign-local-test-password', training: completedTrainingFixture() }),
+    const password = 'campaign-local-test-password';
+    const registered = await request('register', { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ login: 'mechanic', password, confirmPassword: password }),
+    });
+    expect(registered.status).toBe(201);
+    const account: { key: string } = await registered.json();
+    const auth = { Origin: origin, Authorization: `Bearer ${account.key}` };
+    const joined = await request('join', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Механик', faction: 'foundry', role: 'airframe', training: completedTrainingFixture() }),
     });
     expect(joined.status).toBe(201);
-    const account: { key: string } = await joined.json();
-    const auth = { Origin: origin, Authorization: `Bearer ${account.key}` };
     const initial = await request('state', { headers: { ...auth, [campaignSyncHeader]: 'full' } });
     expect(initial.status).toBe(200);
     expect(initial.headers.get('access-control-expose-headers')).toBe(campaignCursorHeader);

@@ -9,7 +9,6 @@ import { completedTrainingFixture } from '../training-fixture';
 import { nextFactorySite } from '../../src/campaign/factory-sites';
 import { factoryId, FACTIONS, ROLES, type CampaignCommand, type CampaignView } from '../../src/campaign/model';
 
-const invite = 'test-industrial-logistics';
 
 test('four players per faction approve and deliver direct orders between real factories', async ({ browser, playwright }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile-chromium', 'Eight independent browsers use a mix of desktop and mobile layouts.');
@@ -17,7 +16,7 @@ test('four players per faction approve and deliver direct orders between real fa
   const folder = await mkdtemp(join(tmpdir(), 'room-factory-logistics-'));
   const request = await playwright.request.newContext();
   const contexts: Awaited<ReturnType<typeof browser.newContext>>[] = [];
-  const env = { ROOM_FACTORY_INVITE: invite, ROOM_FACTORY_MINUTE_MS: '500', ROOM_FACTORY_CAMPAIGN_FILE: join(folder, 'campaign.json') };
+  const env = { ROOM_FACTORY_MINUTE_MS: '500', ROOM_FACTORY_CAMPAIGN_FILE: join(folder, 'campaign.json') };
   const previous = Object.entries(env).map(([key]) => [key, process.env[key]] as const);
   Object.assign(process.env, env);
   let server: Awaited<ReturnType<typeof preview>> | undefined;
@@ -41,10 +40,14 @@ test('four players per faction approve and deliver direct orders between real fa
       for (let index = 0; index < 4; index++) {
         const role = ROLES[index % ROLES.length]!;
         const name = `${faction === 'foundry' ? 'Литейщик' : 'Монтажник'} ${index + 1}`;
-        const response = await request.post(`${api}/join`, { data: { faction, role, name, invite,
-          login: `${faction}-${index + 1}`, password: 'campaign-e2e-secret', training: completedTrainingFixture() } });
+        const password = 'campaign-e2e-secret';
+        const registered = await request.post(`${api}/register`, { data: { login: `${faction}-${index + 1}`, password, confirmPassword: password } });
+        expect(registered.status()).toBe(201);
+        const { key } = await registered.json();
+        const response = await request.post(`${api}/join`, { headers: headers(key),
+          data: { faction, role, name, training: completedTrainingFixture() } });
         expect(response.status()).toBe(201);
-        const { key, view: initial } = await response.json();
+        const initial: CampaignView = await response.json();
         const placed = await command(key, { type: 'edit', revision: initial.player.revision, command: starterAssembly(role) });
         expect(placed.ok()).toBe(true);
         const assembled: CampaignView = await placed.json();

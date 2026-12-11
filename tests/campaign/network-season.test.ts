@@ -14,7 +14,6 @@ import type { WorldCommand } from '../../src/campaign/world-model';
 import type { FactoryCommand } from '../../src/core/types';
 import { completedTrainingFixture } from '../training-fixture';
 
-const invite = 'network-season-scenario';
 const password = 'season-account-passphrase';
 const minuteMs = 250;
 const roles: Role[] = ['airframe', 'controller', 'battery', 'controller'];
@@ -63,7 +62,6 @@ it('runs a 4v4 campaign over HTTP from registration through a contested win and 
   }
   await writeFile(file, JSON.stringify({ campaign, minuteMs, keys: {} }));
   vi.stubEnv('ROOM_FACTORY_CAMPAIGN_FILE', file);
-  vi.stubEnv('ROOM_FACTORY_INVITE', invite);
   vi.stubEnv('ROOM_FACTORY_MINUTE_MS', String(minuteMs));
   const epoch = Date.UTC(2026, 11, 10, 12);
   let now = epoch;
@@ -107,9 +105,12 @@ it('runs a 4v4 campaign over HTTP from registration through a contested win and 
       const accounts: Account[] = [];
       for (const [index, role] of roles.entries()) {
         const login = `${faction}-${index + 1}`;
-        const response = await request('join', { invite, login, name: login, password, faction, role, training });
+        const registered = await request('register', { login, password, confirmPassword: password });
+        expect(registered.status).toBe(201);
+        const { key } = await registered.json() as { key: string };
+        const response = await request('join', { name: login, faction, role, training }, { key, id: '' });
         expect(response.status).toBe(201);
-        const { key, view } = await response.json() as { key: string; view: CampaignView };
+        const view = await response.json() as CampaignView;
         expect(view.player).toMatchObject({ faction, role, starterBlueprint: 'incomplete' });
         accounts.push({ key, id: view.player.id });
       }

@@ -10,8 +10,9 @@ import { mountGovernanceUi } from './governance-ui';
 import { matchingProposal, requiresFactionVote } from './governance';
 import { mountFrontierMap, VEHICLE_STATUS } from './frontier-map';
 import { mapIcon } from './map-scene';
+import { campaignSetupRequired, newPasswordMinimum, passwordMaximum } from './auth';
 import { campaignIdentity, campaignKey, campaignStatus, campaignUrl, CampaignRequestError, getCampaign, isStaleCampaignView,
-  join, login, logoutCampaign, multiplayerCampaign, saveCampaignKey, setCampaignCredentials } from './client';
+  join, login, logoutCampaign, multiplayerCampaign, register, saveCampaignKey, setCampaignCredentials } from './client';
 import type { CampaignAccess, CampaignMode } from './access';
 import { ASSEMBLY, CAMPAIGN_MINUTES, CYCLE_MINUTES, FACTIONS, FACTION_NAMES, GOODS, MODULES, ROLES, ROLE_NAMES, SUPPLY, cargoSize, factoryId, hubId, isCampaignProduct, isGood, warehouseLoad, type CampaignCommand, type CampaignView, type Inventory, type Module } from './model';
 
@@ -68,16 +69,13 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
           <label>Пароль<input name="password" type="password" required maxlength="128" autocomplete="current-password"></label>
           <button class="btn btn--primary">Войти</button>
         </form>
-        <details><summary>Получить завод по приглашению</summary>
-          <p>Перед регистрацией завершите <a href="${campaignUrl('map', 'training')}">обучение кампании</a>.</p>
-          <form id="campaign-join" class="campaign-form">
-            <label>Имя<input name="name" required maxlength="32" autocomplete="nickname"></label>
+        <details><summary>Создать аккаунт</summary>
+          <form id="campaign-register" class="campaign-form">
             <label>Логин<input name="login" required minlength="3" maxlength="32" autocomplete="username"></label>
-            <label>Пароль<input name="password" type="password" required minlength="10" maxlength="128" autocomplete="new-password"></label>
-            <label>Фракция<select name="faction">${FACTIONS.map(faction => option(faction, FACTION_NAMES[faction])).join('')}</select></label>
-            <label>Специализация<select name="role">${ROLES.map(role => option(role, ROLE_NAMES[role])).join('')}</select></label>
-            <label>Код приглашения<input name="invite" type="password" maxlength="128" required></label>
-            <button class="btn btn--primary">Получить завод</button>
+            <label>Пароль<input name="password" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
+            <label>Повтори пароль<input name="confirmPassword" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
+            <p>От ${newPasswordMinimum} символов.</p>
+            <button class="btn btn--primary">Зарегистрироваться</button>
           </form>
         </details>
         <details><summary>Войти со старым ключом</summary>
@@ -86,6 +84,20 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
             <button class="btn">Войти</button>
           </form>
         </details>
+      </section>
+      <section id="campaign-setup" class="campaign-panel" hidden>
+        <h2>Настройка завода</h2>
+        <div id="campaign-setup-training" hidden>
+          <p>Пройди обучение, чтобы выбрать фракцию и получить завод.</p>
+          <a class="btn btn--primary" href="${campaignUrl('map', 'training')}">Пройти обучение</a>
+        </div>
+        <form id="campaign-join" class="campaign-form" hidden>
+          <label>Имя<input name="name" required maxlength="32" autocomplete="nickname"></label>
+          <label>Фракция<select name="faction">${FACTIONS.map(faction => option(faction, FACTION_NAMES[faction])).join('')}</select></label>
+          <label>Специализация<select name="role">${ROLES.map(role => option(role, ROLE_NAMES[role])).join('')}</select></label>
+          <button class="btn btn--primary">Получить завод</button>
+        </form>
+        <button type="button" class="btn" data-command="logout">Выйти</button>
       </section>
       <div id="campaign-body" hidden>
         <div id="campaign-learning" ${mode === 'training' ? '' : 'hidden'}></div>
@@ -146,7 +158,8 @@ function renderMarkup(root: HTMLElement, mode: CampaignMode): void {
             <button class="btn" data-command="reveal">Показать старый ключ</button>
             <form id="campaign-credentials" class="campaign-form">
               <label>Логин<input name="login" required minlength="3" maxlength="32" autocomplete="username"></label>
-              <label>Пароль<input name="password" type="password" required minlength="10" maxlength="128" autocomplete="new-password"></label>
+              <label>Пароль<input name="password" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
+              <label>Повтори пароль<input name="confirmPassword" type="password" required minlength="${newPasswordMinimum}" maxlength="${passwordMaximum}" autocomplete="new-password"></label>
               <button class="btn" type="submit">Настроить вход</button>
             </form>
           </div>
@@ -196,10 +209,19 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
     }
   }
 
+  async function showSetup(): Promise<void> {
+    const proof = (await import('./training')).completedTrainingProof();
+    find('#campaign-login').hidden = true;
+    find('#campaign-setup').hidden = false;
+    find('#campaign-setup-training').hidden = !!proof;
+    find('#campaign-join').hidden = !proof;
+  }
+
   function show(view: CampaignView): void {
     if (current === view || current && isStaleCampaignView(current, view)) return;
     current = view;
     find('#campaign-login').hidden = true;
+    find('#campaign-setup').hidden = true;
     find('#campaign-body').hidden = false;
     find('#campaign-nav').hidden = false;
     const player = view.player;
@@ -440,18 +462,28 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
           const result = await login({ login: str('login'), password: str('password') });
           saveCampaignKey(result.key);
           form.reset();
-          show(result.view);
-          void loadIdentity();
+          if (result.view) {
+            show(result.view);
+            void loadIdentity();
+          } else await showSetup();
+        });
+        break;
+      case 'campaign-register':
+        void run(async () => {
+          if (str('password') !== str('confirmPassword')) throw new Error('Пароли не совпадают.');
+          const result = await register({ login: str('login'), password: str('password'), confirmPassword: str('confirmPassword') });
+          saveCampaignKey(result.key);
+          form.reset();
+          await showSetup();
         });
         break;
       case 'campaign-join':
         void run(async () => {
           const proof = (await import('./training')).completedTrainingProof();
           if (!proof) throw new Error('Сначала завершите обучение кампании.');
-          const result = await join({ ...Object.fromEntries(data), training: proof });
-          saveCampaignKey(result.key);
+          const view = await join({ ...Object.fromEntries(data), training: proof });
           form.reset();
-          show(result.view);
+          show(view);
           void loadIdentity();
         });
         break;
@@ -467,7 +499,8 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
         break;
       case 'campaign-credentials':
         void run(async () => {
-          const result = await setCampaignCredentials({ login: str('login'), password: str('password') });
+          if (str('password') !== str('confirmPassword')) throw new Error('Пароли не совпадают.');
+          const result = await setCampaignCredentials({ login: str('login'), password: str('password'), confirmPassword: str('confirmPassword') });
           saveCampaignKey(result.key);
           form.reset();
           showIdentity(result.login);
@@ -543,11 +576,15 @@ export async function mountDashboard(root: HTMLElement, initialError?: string, a
       } else find('#campaign-login').hidden = false;
     } else show(await access.read());
   } catch (error) {
-    if (error instanceof CampaignRequestError && error.status === 401) {
-      saveCampaignKey('');
-      find('#campaign-login').hidden = false;
+    if (error instanceof CampaignRequestError && error.code === campaignSetupRequired) {
+      await showSetup();
+    } else {
+      if (error instanceof CampaignRequestError && error.status === 401) {
+        saveCampaignKey('');
+        find('#campaign-login').hidden = false;
+      }
+      message(error instanceof Error ? error.message : 'Не удалось открыть кампанию.');
     }
-    message(error instanceof Error ? error.message : 'Не удалось открыть кампанию.');
   }
   if (initialError && !current) message(initialError);
   window.setInterval(async () => {
