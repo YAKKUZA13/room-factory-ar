@@ -3,6 +3,8 @@ import type { CampaignState, Faction, Inventory } from './model';
 import type { ItemType } from '../core/types';
 
 export const FULL_DURATION = 21 * 24 * 60;
+export const EXCHANGE_DELIVERY_MINUTES = 20;
+export const SOLO_BUY_LIMIT = 30;
 export const STARTING_RESEARCH = ['metallurgy', 'chemistry', 'machining'] as const;
 export type Material = ItemType;
 export const MATERIALS = Object.keys(ITEM_LABELS) as Material[];
@@ -55,7 +57,7 @@ export function getResearch(id: ResearchId): Research {
   return { name, requires, inputs };
 }
 
-export const CARGO_COMPONENTS = { frame: 4, motors: 4, battery: 2, controller: 1, radio: 1 } as const;
+export const CARGO_COMPONENTS = { frame: 1, motors: 1, battery: 1, radio: 1 } as const;
 
 export const TRANSPORT = {
   scout: ['Scout-01', 4, 4, 4, 3, 5, 'telemetry', { sensor: 2, battery: 1, airframe: 1 }],

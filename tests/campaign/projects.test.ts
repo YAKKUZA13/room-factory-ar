@@ -6,6 +6,7 @@ import { applyGovernedCampaignCommand } from '../../src/campaign/governance';
 import { factoryId, hubId, type CampaignCommand, type Inventory } from '../../src/campaign/model';
 import { hasProject, installedProjectModules, projectWarehouse } from '../../src/campaign/projects';
 import { estimateTrip } from '../../src/campaign/transport';
+import { TERRITORY_INCOME } from '../../src/campaign/strategy';
 import type { WorldCommand } from '../../src/campaign/world-model';
 
 function prepare() {
@@ -78,6 +79,8 @@ describe('shared construction sites', () => {
     expect(site()!.stock).toEqual({ relay: 0, controller: 0 });
     expect(warehouse(state, hubId('foundry')).stock).toEqual(materials);
     expect(player('buyer').contribution?.total.modules).toBe(1);
+    expect(player('buyer').contribution?.recent).toMatchObject([{kind:'module',project:'mobile',module:1}]);
+    expect(player('supplier').contribution?.recent).toMatchObject([{kind:'delivery',project:'mobile',units:20}]);
     expect(() => buyerAction(install)).toThrow('не установленный модуль');
   });
 
@@ -118,6 +121,32 @@ describe('shared construction sites', () => {
     expect(player('supplier').factory.credits).toBe(60);
     expect(warehouse(state, destination.id).stock.controller).toBe(12);
     expect(installedProjectModules(state, 'foundry', 'mobile')).toEqual([]);
+  });
+
+  it('settles an approved public order exactly once when a real cycle transfers the site', () => {
+    const { state, sector, buyerAction, approve, advance, open, site } = prepare();
+    const world = state.world!;
+    world.technologies.foundry.push('mobile-plants');
+    const id = open().id;
+    const treasury = state.world!.treasury.foundry;
+    buyerAction({action:'project-contract',project:'mobile',good:'steel',quantity:19,price:12,hours:24,factionFunds:true});
+    expect(state.contracts).toHaveLength(0);
+    approve();
+    expect(state.world!.treasury.foundry).toBe(treasury-228);
+    const store = warehouse(state,id);
+    store.stock = {steel:3};
+    store.projectModules = [2];
+    state.world!.sectors.find(s=>s.q===-2 && s.r===0)!.owner='relay';
+    state.world!.front={sectors:{[sector.id]:{units:{relay:1},claim:{faction:'relay',since:0}}},marches:[]};
+    state.minute=359;
+    advance(360);
+    expect(site()).toBeUndefined();
+    expect(warehouse(state,id)).toMatchObject({faction:'relay',stock:{steel:3},projectModules:[2]});
+    expect(state.contracts[0]!.deadline).toBe(360);
+    const after = treasury + TERRITORY_INCOME * state.world!.sectors.filter(s=>s.owner==='foundry').length;
+    expect(state.world!.treasury.foundry).toBe(after);
+    advance(361);
+    expect(state.world!.treasury.foundry).toBe(after);
   });
 
   it('returns reserved freight when control is lost and leaves installed modules at the captured site', () => {

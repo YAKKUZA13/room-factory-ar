@@ -8,6 +8,8 @@ export interface ViewerStats {
   drawCalls: number;
   triangles: number;
   visibleMeshes: number;
+  geometries: number;
+  textures: number;
 }
 
 export interface ViewerCallbacks {
@@ -43,7 +45,11 @@ export class Desktop3DViewer {
   private running = false;
   private lastFrameTime = 0;
   private userInteracted = false;
+  private landscape?: boolean;
+  private lastTouch = -Infinity;
   private readonly initialDirection = new THREE.Vector3(0.6, 0.36, 0.72).normalize();
+  private training = false;
+  private lessonFocus = false;
   private readonly target = new THREE.Vector3(0, 0.14, 0);
   private fps = 0;
   private fpsFrames = 0;
@@ -103,6 +109,7 @@ export class Desktop3DViewer {
     this.canvas.style.touchAction = 'none';
     this.canvas.tabIndex = 0;
     this.canvas.setAttribute('aria-label', '3D-сцена завода');
+    this.canvas.addEventListener('touchend', this.consumeLessonTap, { passive: false });
     this.canvas.addEventListener('pointerdown', this.handlePointerDown, true);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
     this.canvas.addEventListener('pointercancel', this.handlePointerCancel);
@@ -136,7 +143,27 @@ export class Desktop3DViewer {
     this.controls.update();
   }
 
+  focusStation(x: number, height: number, z: number): void {
+    this.flushControlMotion();
+    this.target.set(x, height + 0.025, z);
+    this.frameFactory(true);
+  }
+
+  frameLesson(x = 0, z = 0, close = false): void {
+    this.training = true;
+    this.lessonFocus = close;
+    this.flushControlMotion();
+    this.target.set(x, 0.02, z);
+    this.resize();
+    this.frameFactory(close);
+  }
+
+  finishLessonFocus(): void {
+    if (this.lessonFocus) this.frameLesson();
+  }
+
   resetView(heightMeters: number): void {
+    if (this.training) return this.frameLesson();
     this.flushControlMotion();
     this.target.set(0, heightMeters + 0.14, 0);
     this.frameFactory();
@@ -184,6 +211,7 @@ export class Desktop3DViewer {
       fps: this.fps,
       frameTimeP95: percentile(this.frameTimeSamples, 0.95),
       drawCalls: this.drawCalls,
+      ...this.renderer.info.memory,
       triangles: this.triangles,
       visibleMeshes,
     };
@@ -202,6 +230,7 @@ export class Desktop3DViewer {
   dispose(): void {
     this.stop();
     this.resizeObserver.disconnect();
+    this.canvas.removeEventListener('touchend', this.consumeLessonTap);
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown, true);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel);
@@ -247,23 +276,40 @@ export class Desktop3DViewer {
     const parent = this.canvas.parentElement;
     const width = Math.max(1, parent?.clientWidth ?? window.innerWidth);
     const height = Math.max(1, parent?.clientHeight ?? window.innerHeight);
+    const landscape = width > height;
+    if (this.landscape !== undefined && landscape !== this.landscape) {
+      this.userInteracted = false;
+      this.pointerDown = null;
+      this.activePointers.clear();
+    }
+    this.landscape = landscape;
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     // Reserve space for the bottom mobile dock; keep the factory in the usable scene area.
-    this.camera.setViewOffset(width, height, 0, Math.round(height * (width < 700 ? 0.14 : 0.06)), width, height);
+    const offset = this.training ? (width < 700 ? 0.035 : 0.13) : (width < 700 ? 0.14 : 0.06);
+    const compact = height <= 500 && landscape;
+    this.camera.setViewOffset(width, height, compact ? Math.round(width * .175) : 0,
+      Math.round(height * (compact ? -.03 : offset)), width, height);
     this.renderer.setSize(width, height, false);
-    if (!this.userInteracted) this.frameFactory();
+    if (!this.userInteracted) this.frameFactory(this.lessonFocus);
   }
 
   /** Fits the ~1 m factory platform into the current viewport. */
-  private frameFactory(): void {
+  private frameFactory(close = false): void {
     const aspect = Math.max(0.2, this.camera.aspect);
     const verticalFov = (this.camera.fov * Math.PI) / 180;
     const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect);
     const verticalDistance = 0.68 / Math.tan(verticalFov / 2);
     const horizontalDistance = 0.68 / Math.tan(horizontalFov / 2);
     const distance = Math.min(4.6, Math.max(1.45, Math.max(verticalDistance, horizontalDistance) * 1.12));
-    this.camera.position.copy(this.target).addScaledVector(this.initialDirection, distance);
+    if (this.training || close) {
+      const radius = close ? 0.32 : Math.max(0.56, 0.85 * Math.min(aspect, 1));
+      const fit = radius / (Math.min(1, aspect) * Math.tan(verticalFov / 2));
+      this.camera.position.copy(this.target).addScaledVector(new THREE.Vector3(0, 0.88, 0.47).normalize(), fit);
+    } else if (aspect < .8 || this.canvas.clientHeight <= 500) {
+      const fit = (this.canvas.clientHeight <= 500 ? .71 : .60) / (Math.min(1,aspect)*Math.tan(verticalFov/2));
+      this.camera.position.copy(this.target).addScaledVector(new THREE.Vector3(.06,.91,.41).normalize(), fit);
+    } else this.camera.position.copy(this.target).addScaledVector(this.initialDirection, distance);
     this.controls.target.copy(this.target);
     this.controls.update();
   }
@@ -287,8 +333,15 @@ export class Desktop3DViewer {
     this.scene.add(hemisphere, key, fill);
   }
 
+  // pointerup already handled the tap. A compatibility click can hit a button
+  // in the inspector which just opened beneath the finger.
+  private consumeLessonTap = (event: TouchEvent): void => {
+    if (event.cancelable) event.preventDefault();
+  };
+
   private handlePointerDown = (event: PointerEvent): void => {
     this.canvas.focus({ preventScroll: true });
+    if (event.pointerType !== 'mouse') this.lastTouch = performance.now();
     this.activePointers.add(event.pointerId);
     if (this.activePointers.size > 1) { this.pointerDown = null; return; }
     if (event.button !== 0) return;
@@ -311,7 +364,7 @@ export class Desktop3DViewer {
     this.activePointers.delete(event.pointerId);
     const start = this.pointerDown;
     this.pointerDown = null;
-    if (!start || start.id !== event.pointerId) return;
+    if (event.defaultPrevented || !start || start.id !== event.pointerId) return;
     if (this.grabbedBuilding) {
       this.grabbedBuilding = false;
       this.controls.enabled = true;
@@ -319,7 +372,10 @@ export class Desktop3DViewer {
         this.callbacks.onBuildingDrop(event.clientX, event.clientY);
         return;
       }
+      // Cancelling the grab already selects its owner. A second raycast here
+      // could immediately clear that selection on a gap in the mesh.
       this.callbacks.onBuildingCancel();
+      return;
     }
     const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     const duration = performance.now() - start.time;
@@ -357,7 +413,7 @@ export class Desktop3DViewer {
   };
 
   private handleDoubleClick = (event: MouseEvent): void => {
-    if (event.button === 0) this.callbacks.onDoubleTap(event.clientX, event.clientY);
+    if (event.button === 0 && performance.now() - this.lastTouch > 800) this.callbacks.onDoubleTap(event.clientX, event.clientY);
   };
 
   private handleContextMenu = (event: Event): void => {

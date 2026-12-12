@@ -1,3 +1,4 @@
+import type { ProjectId } from './content';
 import { CYCLE_MINUTES, type Faction, type Player } from './model';
 
 export interface ContributionTotals {
@@ -7,7 +8,14 @@ export interface ContributionTotals {
   modules: number;
 }
 
+export type WorkRecord = { minute:number } & (
+  | { kind:'delivery'; units:number; destination:string; vehicle:string; order?:string; paid:number; project?:ProjectId }
+  | { kind:'module'; project:ProjectId; module:number }
+);
+
 export interface Contribution {
+  recent?: WorkRecord[];
+  emptyReturns?: number;
   total: ContributionTotals;
   cycles: Record<number, ContributionTotals>;
 }
@@ -44,4 +52,13 @@ export function recordContribution(player: Player, minute: number, metric: keyof
   const cycle = Math.ceil(Math.max(1, minute) / CYCLE_MINUTES);
   (record.cycles[cycle] ??= emptyContribution())[metric] += amount;
   record.total[metric] += amount;
+}
+
+// A short, private trail of completed work. Totals remain authoritative
+// even after older receipts roll out of this window.
+export function recordWork(player:Player, work:WorkRecord):void {
+  if (!player.contribution) return;
+  const recent = player.contribution.recent ??= [];
+  recent.push(work);
+  if (recent.length > 12) recent.shift();
 }

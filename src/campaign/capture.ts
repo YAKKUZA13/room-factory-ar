@@ -57,12 +57,15 @@ export function transferCapturedSites(state: CampaignState, sector: number, vict
       drone.route.from = remap(drone.route.from);
       drone.route.to = remap(drone.route.to);
     }
+    if (drone.lastUnload) drone.lastUnload.warehouse = remap(drone.lastUnload.warehouse);
     if (drone.pendingHome) drone.pendingHome = remap(drone.pendingHome);
     if (drone.inboundTo) drone.inboundTo = remap(drone.inboundTo);
     for (const stop of drone.flight ?? []) stop.warehouse = remap(stop.warehouse);
     if (!lostHome) continue;
-    if (drone.phase === 'idle' || drone.phase === 'charging' || drone.phase === 'maintenance') drone.faction = victor;
-    else drone.home = hubId(drone.faction);
+    if (drone.phase === 'idle' || drone.phase === 'charging' || drone.phase === 'maintenance') {
+      delete drone.lastUnload;
+      drone.faction = victor;
+    } else drone.home = hubId(drone.faction);
   }
   for (const contract of state.contracts) if (contract.to) contract.to = remap(contract.to);
   for (const purchase of state.purchases) purchase.to = remap(purchase.to);

@@ -201,3 +201,31 @@ describe('offline campaign', () => {
     expect(state.winner).toBe('relay');
   }, 15_000);
 });
+
+it('persists each bounded offline batch, skips only minutes after 24 hours and resumes on return',async()=>{
+  const {state,player}=activeSolo();
+  let time=1000+1500*1000;
+  let save=JSON.stringify(state);
+  const storage={getItem:()=>save,setItem:(_:string,s:string)=>{save=s;}};
+  const open=()=>createSoloAccess(storage,()=>time,1000);
+  let solo=open();
+  let latest=await solo.read();
+  expect(latest).toMatchObject({minute:180,catchUpTo:1500});
+  await expect(solo.send({type:'world',command:{action:'funding',quantity:50}})).rejects.toThrow('досчитывает');
+  solo=open();
+  for(let i=0;i<8 && latest.catchUpTo;i++){
+    latest=await solo.read(latest);
+    expect(latest.minute).toBe(JSON.parse(save).minute);
+    if (latest.catchUpTo) expect(latest.player.lastActiveMinute).toBe(0);
+  }
+  expect(latest.minute).toBe(1500);
+  expect(latest.catchUpTo).toBeUndefined();
+  expect(latest.player.offline).toEqual({through:1500,skipped:60});
+  expect(latest.player.factory.credits).toBe(player.factory.credits);
+  expect(latest.player.lastActiveMinute).toBe(1500);
+  const seconds=latest.player.factory.simulationTimeSeconds;
+  time+=1000;
+  const next=await solo.read(latest);
+  expect(next.player.factory.simulationTimeSeconds).toBeCloseTo(seconds+2);
+  expect(next.player.offline?.skipped).toBe(60);
+},30000);

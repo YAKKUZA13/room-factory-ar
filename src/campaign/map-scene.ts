@@ -1,3 +1,8 @@
+import { projectCaptions, projectLayers } from './project-art';
+import { goalState, isGoal, HOLD_CYCLES } from './strategy';
+import { mapVehicle, markerSlot } from './map-vehicles';
+import { journey, renderMinute } from './journey';
+import { vehicleLabel } from './vehicle-labels';
 import { ITEM_LABELS } from '../core/recipes';
 import { FIELD_KIND, neighbors, type Sector } from './content';
 import { basemap, MAP_HEIGHT as height, MAP_WIDTH as width } from './cartography';
@@ -14,9 +19,6 @@ const markerZoom = 9;
 const depotIcon = '<path d="M-9-4 0-9 9-4V7H-9zM-5 0H5M-5 3H5"/>';
 const factoryIcon = '<path d="M-7 6V-1l4 2v-4l4 3v-4h5V6z"/>';
 const constructionIcon = '<path d="M-6 7h12M-2 7V-7M-7-3l5-4 8 4H-7M4-3v5l-2 2"/>';
-const droneIcon = '<path d="m0-7 4 5 5 2-1 3-5-1-3 5-3-5-5 1-1-3 5-2z"/>';
-const trainIcon = '<path d="M-6-7H6V4H-6zM-4-4H4M-4 1h2m4 0h2M-4 4l-3 3m11-3 3 3"/>';
-const groundIcon = '<path d="M-8 3V-5H2V-1H6L8 1V3H6M-4 3H3"/><circle cx="-6" cy="4" r="1.5"/><circle cx="5" cy="4" r="1.5"/>';
 const forceIcon = '<path d="M-5 2 0-3 5 2M-5 6 0 1 5 6"/>';
 const sites: Record<Sector['kind'], string> = {
   base: '<path d="m0-13 12 7v12L0 13-12 6V-6zM-5 5V-5H5V5z"/>',
@@ -68,18 +70,22 @@ const hex = Array.from({ length: 6 }, (_, index) => {
   return `${((radius - 0.9) * Math.cos(angle)).toFixed(2)},${((radius - 0.9) * Math.sin(angle)).toFixed(2)}`;
 }).join(' ');
 
-export function mapIcon(kind: 'depot' | 'drone' | 'train'): string {
-  const icon = kind === 'depot' ? depotIcon : kind === 'train' ? trainIcon : droneIcon;
+export function mapIcon(kind: 'depot'): string {
+  const icon = { depot:depotIcon }[kind];
   return `<svg viewBox="-12 -12 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">${icon}</svg>`;
 }
 
-interface SceneSelection { sector: number; depot: string | null; drone: string | null; from: string | null; to: string | null }
+interface SceneSelection {
+  sector: number; depot: string | null; drone: string | null; from: string | null; to: string | null;
+  choosing?: boolean;
+  lesson?: { source: string; hub: string; choosing: boolean };
+}
 type SceneAction = (data: DOMStringMap) => void;
 
 export function createMapScene(host: HTMLElement, activate: SceneAction) {
   host.innerHTML = `
     <div class="frontier-map-viewport">
-      <svg class="frontier-scene" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet" role="group" aria-label="Интерактивная карта континента">
+      <svg class="frontier-scene" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMidYMid meet" role="group" tabindex="0" aria-label="Интерактивная карта континента">
         <g class="frontier-camera">
           ${basemap()}
           <g class="frontier-parks" aria-hidden="true"></g><g class="frontier-cells"></g><g class="frontier-lines"></g>
@@ -95,6 +101,7 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
         <button type="button" class="icon-btn" data-map-zoom="factory" aria-label="Показать мой завод">${mapIcon('depot')}</button>
         <button type="button" class="icon-btn" data-map-boundaries aria-pressed="false" aria-label="Границы секторов">◇</button>
       </div>
+      <div class="trip-strip" hidden></div>
       <div class="frontier-legend"><span data-owner="foundry">${FACTION_NAMES.foundry}</span><span data-owner="relay">${FACTION_NAMES.relay}</span><span data-owner="neutral">Нейтральные</span><span class="legend-rail">Магистраль</span><span class="legend-forces">Техника</span></div>
     </div>`;
   const viewport = host.querySelector<HTMLElement>('.frontier-map-viewport')!;
@@ -107,6 +114,12 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
   const fleet = svg.querySelector<SVGGElement>('.frontier-aircraft')!;
   const forces = svg.querySelector<SVGGElement>('.frontier-forces')!;
   const marches = svg.querySelector<SVGGElement>('.frontier-marches')!;
+  const strip = viewport.querySelector<HTMLElement>('.trip-strip')!;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let shown: Drone[] = [];
+  let grouped = new Map<string,number>();
+  let following = '';
+  let lastLeg = '';
   const layers = new WeakMap<Element, string>();
   let view: CampaignView | undefined;
   let selected: SceneSelection | undefined;
@@ -116,7 +129,6 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
   let clusters = new Map<string, { location: Point; zoom: number; sector: number }>();
   let zoom = 1;
   let pan = { x: 0, y: 0 };
-  let drag: { id: number; x: number; y: number; base: Point } | undefined;
   let dragged = false;
   let frame = 0;
   let visible = false;
@@ -134,7 +146,11 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
 
   function transform(): void {
     camera.setAttribute('transform', `translate(${width / 2 + pan.x} ${height / 2 + pan.y}) scale(${zoom}) translate(${-width / 2} ${-height / 2})`);
-    svg.dataset.detail = zoom >= 5 ? 'site' : zoom >= 2.8 ? 'region' : 'continent';
+    const detail = zoom >= 5 ? 'site' : zoom >= 2.8 ? 'region' : 'continent';
+    if (svg.dataset.detail !== detail) {
+      svg.dataset.detail = detail;
+      paintFleet();
+    }
     paintDepots();
     paintForces();
     paintVehicles();
@@ -160,7 +176,7 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       } else if (store.project) {
         const index = projectCount.get(store.sector) ?? 0;
         const center = project(sector);
-        points.set(store.id, { x: center.x + (index % 3 - 1) * 17, y: center.y - 20 - Math.floor(index / 3) * 15 });
+        points.set(store.id, { x: center.x + (index % 3 - 1) * 19, y: center.y - 4 + Math.floor(index / 3) * 10 });
         facilities.push(store);
         projectCount.set(store.sector, index + 1);
       } else {
@@ -182,11 +198,16 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
   function paintDepots(): void {
     if (!view?.world || !selected) return;
     const own = factoryId(view.player.id);
-    const { from, to, depot } = selected;
+    const { depot, lesson } = selected;
+    const tracked = !lesson && !selected.from && !selected.to && view.drones.find(d => d.id === selected!.drone && d.flight);
+    const trip = tracked && journey(view,tracked);
+    const from = trip ? trip.from : selected.from;
+    const to = trip ? trip.to : selected.to;
     clusters = new Map();
     const markers: string[] = [];
     const foreground: string[] = [];
-    const scale = (1 / zoom).toFixed(4);
+    const pixel = 1 / (screenScale() || 1);
+    const scale = ((lesson ? pixel : Math.max(1, Math.min(pixel, zoom < 2.8 ? 1.57 : 3))) / zoom).toFixed(4);
     function showStore(store: Warehouse): void {
       const point = points.get(store.id)!;
       if (!onScreen(point)) return;
@@ -195,11 +216,40 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       const pressed = Boolean(waypoint || store.id === depot);
       if (store.park !== undefined && zoom < 2.8 && !pressed) return;
       const name = safe(store.label);
-      (pressed ? foreground : markers).push(`<g transform="translate(${point.x} ${point.y}) scale(${scale})" class="frontier-depot${factory ? ' frontier-factory-site' : store.park !== undefined ? ' frontier-park-depot' : ''}"
+      if (lesson) {
+        const hub = store.id === lesson.hub;
+        if (!hub && store.id !== lesson.source) return;
+        const enabled = hub && lesson.choosing;
+        foreground.push(`<g transform="translate(${point.x} ${point.y}) scale(${scale})" class="frontier-depot delivery-pin"
+          data-depot="${safe(store.id)}" data-choosing="${enabled}" aria-label="${name}" ${enabled ? 'role="button" tabindex="0"' : 'role="img"'}>
+          <title>${name}</title><circle r="20"/>${hub ? depotIcon : factoryIcon}
+          <text y="${hub ? 36 : -27}">${name}</text></g>`);
+        return;
+      }
+      const terminal = store.park !== undefined;
+      const detailed = zoom >= markerZoom && (factory || terminal || !store.project);
+      const size = detailed ? Math.min((factory ? 1.72 : 3.2) / 24, 1.7 * pixel / zoom) : Number(scale);
+      const construction = store.project && zoom >= 5 && !waypoint
+        ? `<rect class="map-site" x="-26" y="-13" width="52" height="26" rx="3"/>
+           <g class="project-art" transform="scale(.36) translate(-68 -32)">${projectLayers(store.project,store.projectModules ?? [])}</g>` : '';
+      const symbol = factory ? factoryIcon : store.project ? constructionIcon : depotIcon;
+      const building = `<g class="park-building">
+        <rect x="-11" y="-9" width="22" height="18" rx="2"/>
+        <path d="M-9-3 0-7 9-3V6H-9Z" fill="#859ca3"/><path d="M-9-3H9L0-7Z" fill="#f3f5ed"/>
+        ${factory ? '<path d="M-7-4V-9H-4V-5M-6 0H-3M0 0H3M-6 3H-3M0 3H3"/>' :
+          '<path d="M-7 6V0H-1V6M2 6V0H7V6" fill="#ffe0a2"/>'}
+        </g>`;
+      const label = pressed && zoom >= 2.8 ? (waypoint ? waypoint + ' · ' : '') + name : '';
+      const other = waypoint && points.get((waypoint === '2' ? from : to) ?? '');
+      const offset = other && (point.y > other.y || point.y === other.y && waypoint === '2') ? 30 : -24;
+      const compact = zoom < markerZoom && pixel > 1.5;
+      const caption = label && store.project ? (waypoint ? waypoint + ' · ' : '') + projectCaptions[store.project]
+        : compact && label ? name.replace('Сборочный хаб','Хаб').split(' · ').at(-1) : label;
+      (pressed ? foreground : markers).push(`<g transform="translate(${point.x} ${point.y}) scale(${size})" class="frontier-depot${factory ? ' frontier-factory-site' : terminal ? ' frontier-park-depot' : ''}"
         role="button" tabindex="0" data-depot="${safe(store.id)}" data-waypoint="${waypoint}" data-personal="${store.id === own}" aria-label="${name}" aria-pressed="${pressed}">
         <title>${name} · ${warehouseLoad(store)}/${store.capacity}</title>
-        <circle r="${factory ? 7.5 : 10}"/>${waypoint ? `<text y="3">${waypoint}</text>` : factory ? factoryIcon : store.project ? constructionIcon : depotIcon}
-        ${factory && pressed && zoom >= 2.8 ? `<text class="frontier-depot-label" y="-12">${name}</text>` : ''}</g>`);
+        ${construction || (detailed ? building : `<circle r="${factory ? 7.5 : 10}"/>${waypoint ? `<text y="3">${waypoint}</text>` : symbol}`)}
+        ${label ? `<text class="frontier-depot-label" transform="scale(${pixel / zoom / size})" y="${compact ? (offset < 0 ? -13 : 20) : offset}">${caption}</text>` : ''}</g>`);
     }
 
     function showCluster(sector: Sector, key: string, location: Point, count: number, next: number, rival = false): void {
@@ -226,7 +276,8 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       } else {
         for (let park = 0; park < PARKS_PER_SECTOR; park++) {
           const count = group.filter(store => Math.floor(store.plot! / PLOTS_PER_PARK) === park).length;
-          if (count) showCluster(sector, `park-${sectorId}-${park}`, parkCenter(sector, park), count, 11);
+          const center = parkCenter(sector,park);
+          if (count) showCluster(sector, `park-${sectorId}-${park}`, {x:center.x, y:center.y + (park < 2 ? 5 : -5)}, count, 11);
         }
       }
     }
@@ -271,18 +322,19 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
   function paintForces(): void {
     const world = view?.world;
     if (!world) return;
+    const scale = Math.min(2.4,1.15/(screenScale()||1));
     layer(forces, world.sectors.map(sector => {
       const units = world.front?.sectors[sector.id]?.units;
       const stacks = FACTIONS.filter(faction => (units?.[faction] ?? 0) > 0);
       if (!stacks.length) return '';
       const position = project(sector);
-      const anchor = { x: position.x, y: position.y - 24 / Math.sqrt(zoom) };
+      const anchor = { x: position.x, y: position.y - 26 / Math.sqrt(zoom) - 6 * scale / zoom };
       if (!onScreen(anchor)) return '';
       return stacks.map((faction, index) => {
-        const x = anchor.x + (index - (stacks.length - 1) / 2) * 32 / zoom;
+        const x = anchor.x + (index - (stacks.length - 1) / 2) * 32 * scale / zoom;
         const quantity = units![faction]!;
         return `<g class="frontier-force" data-owner="${faction}" data-force-sector="${sector.id}"
-          transform="translate(${x.toFixed(2)} ${anchor.y.toFixed(2)}) scale(${(1 / zoom).toFixed(4)})">
+          transform="translate(${x.toFixed(2)} ${anchor.y.toFixed(2)}) scale(${(scale / zoom).toFixed(4)})">
           <rect x="-15" y="-8" width="30" height="16" rx="3"/><g transform="translate(-7 -1)">${forceIcon}</g>
           <text x="6" y="3">${quantity > 99 ? '99+' : quantity}</text></g>`;
       }).join('');
@@ -298,10 +350,18 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
     layer(parks, sectors.filter(sector => sector.r === 0 && Math.abs(sector.q) >= 3).map(sector =>
       Array.from({ length: PARKS_PER_SECTOR }, (_, index) => {
         const park = parkCenter(sector, index);
-        return `<g transform="translate(${park.x} ${park.y})"><rect x="-11" y="-8" width="22" height="16" rx="1"/>
-          <path d="M-10-4H10M-10 0H10M-10 4H10M0-8V8"/></g>`;
+        const dock = index < 2 ? -1 : 1;
+        return `<g transform="translate(${park.x} ${park.y})"><rect x="-11" y="-8" width="22" height="16" rx=".7"/>
+          <g class="park-lots" transform="scale(1 ${dock})">
+            <path d="M-10.7-5.7H10.7M-10.7-1.9H10.7M-10.7 1.9H10.7M-10.7 5.7H10.7"/>
+            <path d="${Array.from({length:11},(_,n)=>'M'+((n-5)*1.8).toFixed(1)+' -7.5v15').join('')}"/>
+            <path class="park-lane" d="M-10-3.8H10M-10 0H10M-10 3.8H10M0-7.9V10"/>
+            <path class="park-stripe" d="M-10-3.8H10M-10 0H10M-10 3.8H10M0-7.9V10"/>
+            <rect x="-3.6" y="8.3" width="7.2" height="2.7" rx=".25"/>
+            <path class="park-bays" d="M-3.2 9h2M-3.2 9.6h2M-3.2 10.2h2M1.2 9h2M1.2 9.6h2M1.2 10.2h2"/>
+          </g></g>`;
       }).join('')).join(''));
-    layer(cells, sectors.map(sector => {
+    layer(cells, selection.lesson ? '' : sectors.map(sector => {
       const center = project(sector);
       const isOperation = latest.world!.operations.some(operation => operation.sector === sector.id);
       const front = latest.world!.front?.sectors[sector.id];
@@ -309,11 +369,15 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
         ? [`${FACTION_NAMES[faction]} · ${front.units[faction]} дронов`] : []);
       const status = units.length > 1 ? 'contested' : front?.claim?.faction ?? '';
       const main = sector.kind === 'base' || sector.q === 0 && sector.r === 0;
-      const title = [sector.name, sector.material ? ITEM_LABELS[sector.material] : FIELD_KIND[sector.kind], ...units].join(' · ');
+      const goal = isGoal(sector) && goalState(latest,latest.player.faction,sector);
+      const adjacent = neighbors(sectors[selection.sector] ?? sector,sector) === 1;
+      const title = [sector.name, ...(goal ? ['Цель сезона ' + goal.held + '/' + HOLD_CYCLES] : []),
+        ...(adjacent ? ['Соседний сектор'] : []), ...(units.length > 1 ? ['Оспаривается'] : []), sector.material ? ITEM_LABELS[sector.material] : FIELD_KIND[sector.kind], ...units].join(' · ');
       return `<g transform="translate(${center.x.toFixed(2)} ${center.y.toFixed(2)})" class="frontier-hex${isOperation ? ' is-operation' : ''}" role="button" tabindex="0"
-        data-sector="${sector.id}" data-owner="${sector.owner ?? 'neutral'}" data-kind="${sector.kind}" data-frontier-status="${status}" aria-pressed="${sector.id === selection.sector}" aria-label="${safe(title)}">
+        data-sector="${sector.id}" data-adjacent="${adjacent}" data-goal="${goal ? goal.held : ''}" data-owner="${sector.owner ?? 'neutral'}" data-kind="${sector.kind}" data-frontier-status="${status}" aria-pressed="${sector.id === selection.sector}" aria-label="${safe(title)}">
         <title>${safe(title)}</title><polygon points="${hex}"/><g class="frontier-site-icon" transform="translate(0 ${main ? -11 : -4})">${sites[sector.kind]}</g>
-        ${main ? `<text class="frontier-site-label" y="${sector.kind === 'base' ? -34 : 11}">${safe(sector.name)}</text>` : ''}
+        ${goal ? `<g class="goal-mark"><circle cy="-4" r="17"/><path d="M-6 15h5M1 15h5"/></g>` : ''}
+        ${main ? `<text class="frontier-site-label" y="${sector.kind === 'base' ? -34 : 27}">${safe(sector.name)}</text>` : ''}
       </g>`;
     }).join(''));
     const rail = sectors.filter(sector => sector.rail);
@@ -323,10 +387,19 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       const y = from.r === 0 && to.r === 0 ? -3 : 0;
       return `<path class="frontier-track" d="M${a.x} ${a.y + y}L${b.x} ${b.y + y}"/>`;
     })).join('');
+    svg.classList.toggle('choosing-store', !!selection.choosing && !selection.lesson);
     const flights = latest.drones.flatMap(drone => {
       const cls = drone.id === selection.drone ? 'frontier-live is-tracked' : 'frontier-live';
-      if (drone.flight?.length) return drone.flight.slice(1).map((stop, index) => routeLine(drone.flight![index]!.warehouse, stop.warehouse, cls, stop.waypoints));
-      return drone.route ? [plannedLine(drone, drone.route.from, drone.route.to, cls)] : [];
+      if (drone.flight?.length) {
+        const leg = flightEndpoints(drone,latest.minute);
+        return drone.flight.slice(1).map((stop, index) => {
+          const start = drone.flight![index]!.warehouse;
+          if (start === leg.from && stop.warehouse === leg.to) return routeLine(start,stop.warehouse,cls,stop.waypoints);
+          if (drone.phase === 'pickup') return routeLine(start,stop.warehouse,'frontier-next',stop.waypoints);
+          return '';
+        });
+      }
+      return drone.route && drone.phase === 'idle' ? [plannedLine(drone, drone.route.from, drone.route.to, 'frontier-next')] : [];
     }).join('');
     const draftVehicle = latest.drones.find(drone => drone.id === selection.drone);
     const frontMovements = latest.world.front?.marches ?? [];
@@ -336,27 +409,52 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       const to = project(sectors[march.sector]!);
       return `<path class="frontier-advance" data-owner="${march.faction}" d="M${from.x} ${from.y}L${to.x} ${to.y}"/>`;
     }).join('');
-    layer(paths, track + flights + advances + plannedLine(draftVehicle, selection.from, selection.to, 'frontier-planned'));
+    const plan = selection.lesson && !draftVehicle?.route
+      ? plannedLine(draftVehicle, selection.lesson.source, selection.lesson.hub, 'frontier-planned')
+      : plannedLine(draftVehicle, selection.from, selection.to, 'frontier-planned');
+    layer(paths, track + flights + advances + plan);
     paintDepots();
     paintForces();
-    layer(fleet, latest.drones.map(drone => {
-      const mode = transportMode(drone);
-      const icon = mode === 'rail' ? trainIcon : mode === 'ground' ? groundIcon : droneIcon;
-      return `<g class="frontier-drone" role="button" tabindex="0" data-aircraft="${safe(drone.id)}" data-phase="${drone.phase}"
-        aria-pressed="${drone.id === selection.drone}" aria-label="${safe(drone.id)}"><circle class="frontier-drone-marker" r="10"/>${icon}</g>`;
-    }).join(''));
+    paintFleet();
+    const active = !selection.lesson && !selection.from && !selection.to && draftVehicle;
+    strip.hidden = !active || active.phase === 'idle' && !active.route;
+    if (active && !strip.hidden) {
+      const t = journey(latest,active);
+      const content = `<b>${safe(vehicleLabel(active))} · ${safe(t.status)}${t.eta === undefined ? '' : ' · '+t.eta+' мин'}</b>
+        <span>${safe(t.reserved ? 'Резерв · ' + t.reserved : t.manifest)} · ${safe(t.path)}</span>`;
+      if (strip.innerHTML !== content) strip.innerHTML = content;
+    }
+    if (following && following !== selection.drone) following = '';
+    if (following && active && lastLeg !== legKey(active)) focusVehicle(active.id);
     layer(marches, frontMovements.map(march => `<g class="frontier-march" data-owner="${march.faction}" data-march-sector="${march.sector}">
       <circle r="8"/>${forceIcon}</g>`).join(''));
-    paintVehicles();
+    animate();
+  }
+
+  function paintFleet() {
+    if (!view || !selected) return;
+    grouped = new Map();
+    const bases = new Map<string,string>();
+    shown = view.drones.filter(d => {
+      if (selected!.lesson) return d.id === selected!.drone;
+      if (zoom >= 2.8 || d.id === selected!.drone || d.route || d.flight || d.phase !== 'idle') return true;
+      const first = bases.get(d.home);
+      if (!first) { bases.set(d.home,d.id); return true; }
+      grouped.set(first,(grouped.get(first) ?? 1) + 1);
+      return false;
+    });
+    layer(fleet,shown.map(d => mapVehicle(view!,d,d.id === selected!.drone,!!selected!.lesson,grouped.get(d.id) ?? 1)).join(''));
   }
 
   function paintVehicles(): void {
     if (!view) return;
-    const elapsed = view.startedAt && !view.ended ? (Date.now() - view.startedAt) / view.minuteMs : view.minute;
-    const minute = Math.max(view.minute, Math.min(view.minute + 1, elapsed));
-    const parked = new Map<string, number>();
+    const minute = renderMinute(view,Date.now(),reduced.matches);
+    const occupied: Point[] = [];
+    const scale = screenScale() || 1;
+    const unit = (selected?.lesson ? 1.4 / scale : 1 / scale) / zoom;
+    const large = zoom >= 5 && !selected?.lesson;
     const markers = fleet.children;
-    for (const [index, drone] of view.drones.entries()) {
+    for (const [index, drone] of shown.entries()) {
       const endpoints = flightEndpoints(drone, minute);
       const from = points.get(endpoints.from);
       const to = points.get(endpoints.to);
@@ -364,15 +462,30 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       if (!from || !to) { marker.setAttribute('visibility', 'hidden'); continue; }
       marker.removeAttribute('visibility');
       const moving = endpoints.from !== endpoints.to;
-      const stack = moving ? 0 : parked.get(endpoints.to) ?? 0;
-      if (!moving) parked.set(endpoints.to, stack + 1);
       const position = endpoints.waypoints?.length ? polylinePosition(routePoints(endpoints.from, endpoints.to, endpoints.waypoints), endpoints.progress)
         : { x: from.x + (to.x - from.x) * endpoints.progress, y: from.y + (to.y - from.y) * endpoints.progress,
           angle: Math.atan2(to.y - from.y, to.x - from.x) * 180 / Math.PI + 90 };
-      const x = position.x + (moving ? 0 : (19 + (stack % 4) * 23) / zoom);
-      const y = position.y - (moving ? 0 : (14 + Math.floor(stack / 4) * 21) / zoom);
+      const anchor = {x:position.x/unit, y:position.y/unit};
+      const vertical = Math.abs(to.y-from.y) > Math.abs(to.x-from.x);
+      const offset = selected?.lesson ? {x:moving ? 0 : 30,y:moving ? 0 : -14}
+        : large && !moving && drone.phase === 'idle' && drone.id !== selected?.drone ? {x:62,y:-36}
+        : !moving && zoom < 2.8 ? {x:0,y:32}
+        : vertical || !moving && large ? {x:large ? -68 : -30,y:0}
+        : {x:0,y:large ? -55 : -31};
+      const slot = markerSlot({x:anchor.x + offset.x,y:anchor.y + offset.y},occupied,large);
+      const leader = marker.querySelector<SVGLineElement>('.vehicle-leader')!;
+      const dx = Math.round(anchor.x-slot.x), dy = Math.round(anchor.y-slot.y);
+      if (leader.x2.baseVal.value !== dx || leader.y2.baseVal.value !== dy) {
+        leader.setAttribute('x2',String(dx));
+        leader.setAttribute('y2',String(dy));
+        for (const crate of marker.querySelectorAll<SVGGElement>('.vehicle-crate')) {
+          crate.style.setProperty('--dock-x',dx+'px');
+          crate.style.setProperty('--dock-y',(dy-12)+'px');
+        }
+      }
       const angle = moving && transportMode(drone) === 'air' ? position.angle : 0;
-      marker.setAttribute('transform', `translate(${x.toFixed(2)} ${y.toFixed(2)}) rotate(${angle.toFixed(1)}) scale(${(1 / zoom).toFixed(4)})`);
+      marker.querySelector('.vehicle-pin')!.setAttribute('transform',`rotate(${angle.toFixed(1)})`);
+      marker.setAttribute('transform', `translate(${(slot.x*unit).toFixed(3)} ${(slot.y*unit).toFixed(3)}) scale(${unit.toFixed(6)})`);
     }
     for (const [index, march] of (view.world?.front?.marches ?? []).entries()) {
       const from = project(view.world!.sectors[march.from]!);
@@ -381,34 +494,61 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       const x = from.x + (to.x - from.x) * progress;
       const y = from.y + (to.y - from.y) * progress;
       const angle = Math.atan2(to.y - from.y, to.x - from.x) * 180 / Math.PI + 90;
-      marches.children[index]?.setAttribute('transform', `translate(${x.toFixed(2)} ${y.toFixed(2)}) rotate(${angle.toFixed(1)}) scale(${(1 / zoom).toFixed(4)})`);
+      marches.children[index]?.setAttribute('transform', `translate(${x.toFixed(2)} ${y.toFixed(2)}) rotate(${angle.toFixed(1)}) scale(${(Math.min(1.7,1/scale) / zoom).toFixed(4)})`);
     }
   }
 
+  function animate() {
+    cancelAnimationFrame(frame);
+    paintVehicles();
+    if (!visible || reduced.matches || !view || view.ended || document.hidden) return;
+    if (!shown.some(d => !!d.flight) && !view.world?.front?.marches.length) return;
+    const paintedAt = renderMinute(view,Date.now(),false);
+    if (paintedAt < view.minute+1) frame = requestAnimationFrame(animate);
+  }
+  reduced.addEventListener('change',animate);
+  document.addEventListener('visibilitychange',animate);
+  new ResizeObserver(() => transform()).observe(viewport);
   const observer = new IntersectionObserver(entries => {
     visible = !!entries[0]?.isIntersecting;
     cancelAnimationFrame(frame);
     if (!visible) return;
-    const animate = () => {
-      paintVehicles();
-      if (visible) frame = requestAnimationFrame(animate);
-    };
-    frame = requestAnimationFrame(animate);
+    animate();
   });
   observer.observe(viewport);
 
   function selectEvent(event: Event): void {
-    if (dragged) return;
+    if (dragged && event.type === 'click') return;
+    following = '';
     const marker = (event.target as Element).closest<SVGElement>('[data-sector], [data-depot], [data-aircraft], [data-cluster]');
     if (!marker) return;
+    if (selected?.choosing && marker.dataset.aircraft) return;
     const cluster = clusters.get(marker.dataset.cluster ?? '');
-    if (cluster) {
+    if (marker.dataset.aircraft && grouped.has(marker.dataset.aircraft)) {
+      const home = shown.find(d => d.id === marker.dataset.aircraft)?.home;
+      const point = home && points.get(home);
+      if (point) centerAt(point,3.5);
+      activate({ roster:'true' });
+    } else if (cluster) {
       centerAt(cluster.location, Math.max(zoom, cluster.zoom));
       activate({ region: String(cluster.sector) });
     } else activate(marker.dataset);
   }
   svg.addEventListener('click', selectEvent);
   svg.addEventListener('keydown', event => {
+    const arrows: Record<string,Point> = {ArrowUp:{x:0,y:1},ArrowDown:{x:0,y:-1},ArrowLeft:{x:1,y:0},ArrowRight:{x:-1,y:0}};
+    if (Object.hasOwn(arrows,event.key)) {
+      event.preventDefault();
+      following = '';
+      const delta = arrows[event.key]!;
+      moveBy(delta.x * 64,delta.y * 64);
+      return;
+    }
+    if (['+','=','-'].includes(event.key)) {
+      event.preventDefault();
+      zoomAt({x:width/2,y:height/2},event.key === '-' ? 1/1.5 : 1.5);
+      return;
+    }
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();
     selectEvent(event);
@@ -421,14 +561,25 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
       control.setAttribute('aria-pressed', String(shown));
       return;
     }
+    following = '';
     const mode = control.dataset.mapZoom;
-    if (mode === 'factory' && view) {
+    if (mode === 'reset' && selected?.lesson) {
+      focusDelivery(selected.lesson.source, selected.lesson.hub);
+    } else if (mode === 'factory' && view) {
       const id = factoryId(view.player.id);
       const point = points.get(id);
-      if (point) { centerAt(point, 11); activate({ locate: id }); }
+      if (point) { centerAt(point, Math.min(42,22 / screenScale())); activate({ locate: id }); }
     } else if (mode === 'reset') centerAt({ x: width / 2, y: height / 2 }, 1);
     else zoomAt({ x: width / 2, y: height / 2 }, mode === 'in' ? 1.5 : 1 / 1.5);
   });
+
+  function focusDelivery(source: string, hub: string): void {
+    const a = points.get(source);
+    const b = points.get(hub);
+    if (!a || !b) return;
+    const fit = Math.min(width * 0.48 / Math.abs(a.x - b.x), height * 0.51 / Math.abs(a.y - b.y));
+    centerAt({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, Math.max(1,Math.min(selected?.lesson ? 12 : 38, fit)));
+  }
 
   function centerAt(point: Point, level: number): void {
     zoom = level;
@@ -437,8 +588,9 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
   }
 
   function zoomAt(point: Point, factor: number): void {
+    following = '';
     const before = zoom;
-    zoom = Math.max(1, Math.min(16, zoom * factor));
+    zoom = Math.max(1, Math.min(48, zoom * factor));
     const ratio = zoom / before;
     pan = zoom === 1 ? { x: 0, y: 0 } : {
       x: (point.x - width / 2) * (1 - ratio) + pan.x * ratio,
@@ -456,34 +608,71 @@ export function createMapScene(host: HTMLElement, activate: SceneAction) {
     zoomAt({ x: width / 2 + (event.clientX - rect.left - rect.width / 2) / scale,
       y: height / 2 + (event.clientY - rect.top - rect.height / 2) / scale }, event.deltaY < 0 ? 1.25 : 0.8);
   }, { passive: false });
+  function moveBy(dx:number, dy:number) {
+    const limit = (value:number, size:number) => Math.max(-size*zoom/2, Math.min(size*zoom/2,value));
+    pan = { x:limit(pan.x+dx/screenScale(),width), y:limit(pan.y+dy/screenScale(),height) };
+    transform();
+  }
+
+  const fingers = new Map<number,Point>();
+  function pinch() {
+    const [a,b] = [...fingers.values()];
+    if (!a || !b) return;
+    return { x:(a.x+b.x)/2,y:(a.y+b.y)/2,distance:Math.max(1,Math.hypot(a.x-b.x,a.y-b.y)) };
+  }
   svg.addEventListener('pointerdown', event => {
     if (event.button !== 0) return;
-    dragged = false;
-    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, base: { ...pan } };
+    fingers.set(event.pointerId,{x:event.clientX,y:event.clientY});
+    dragged = fingers.size > 1;
+    if (dragged) for (const id of fingers.keys()) svg.setPointerCapture(id);
   });
   svg.addEventListener('pointermove', event => {
-    if (!drag || drag.id !== event.pointerId) return;
-    const dx = event.clientX - drag.x;
-    const dy = event.clientY - drag.y;
-    if (!dragged && Math.hypot(dx, dy) < 6) return;
+    const old = fingers.get(event.pointerId);
+    if (!old) return;
+    const dx = event.clientX-old.x, dy = event.clientY-old.y;
+    if (!dragged && Math.hypot(dx,dy) < 6) return;
     dragged = true;
+    following = '';
     svg.setPointerCapture(event.pointerId);
-    const scale = screenScale();
-    const xLimit = width * zoom / 2;
-    const yLimit = height * zoom / 2;
-    pan = { x: Math.max(-xLimit, Math.min(xLimit, drag.base.x + dx / scale)), y: Math.max(-yLimit, Math.min(yLimit, drag.base.y + dy / scale)) };
-    transform();
+    const before = pinch();
+    fingers.set(event.pointerId,{x:event.clientX,y:event.clientY});
+    const after = pinch();
+    if (before && after) {
+      const rect = svg.getBoundingClientRect();
+      zoomAt({x:width/2 + (before.x-rect.left-rect.width/2)/screenScale(),
+        y:height/2 + (before.y-rect.top-rect.height/2)/screenScale()},after.distance/before.distance);
+      moveBy(after.x-before.x,after.y-before.y);
+    } else moveBy(dx,dy);
   });
-  function release(): void {
-    drag = undefined;
-    setTimeout(() => { dragged = false; }, 0);
+  function release(event: PointerEvent): void {
+    fingers.delete(event.pointerId);
+    if (!fingers.size) setTimeout(() => { if (!fingers.size) dragged = false; },0);
   }
-  svg.addEventListener('pointerup', release);
-  svg.addEventListener('pointercancel', release);
-  window.addEventListener('pagehide', () => { observer.disconnect(); cancelAnimationFrame(frame); }, { once: true });
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  window.addEventListener('pagehide', event => {
+    if (!event.persisted) { observer.disconnect(); cancelAnimationFrame(frame); }
+  });
+
+  function legKey(d:Drone) {
+    return [d.phase,d.flight?.[0]?.minute,d.flight?.at(-1)?.warehouse,d.home].join('/');
+  }
+  function focusVehicle(id:string) {
+    const d = view?.drones.find(d => d.id === id);
+    if (!d || !view) return;
+    const j = journey(view,d);
+    const location = points.get(j.to);
+    if (!location) return;
+    following = id;
+    lastLeg = legKey(d);
+    if (j.from !== j.to && points.has(j.from)) focusDelivery(j.from,j.to);
+    else centerAt(location,j.docked && !d.lastUnload ? 3.5 : 12);
+  }
   transform();
   return {
     update,
-    focusSector(sector: Sector, depot: string | null) { centerAt(depot && points.get(depot) || project(sector), 2.25); },
+    focusDelivery,
+    focusVehicle,
+    focusSector(sector: Sector, depot: string | null) { following = ''; centerAt(depot && points.get(depot) || project(sector), depot ? Math.min(42,22 / screenScale()) : 2.25); },
   };
 }

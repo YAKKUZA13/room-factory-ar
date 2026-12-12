@@ -1,4 +1,5 @@
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Plugin } from 'vitest/config';
@@ -58,13 +59,32 @@ function xrDevAssets(): Plugin {
   };
 }
 
+// Local modes are separate document navigations and lazy chunks. Keep the
+// matching HTML and hashed assets together, even after the connection drops.
+function offlineShell(): Plugin {
+  return {
+    name: 'room-factory-offline',
+    apply: 'build',
+    enforce: 'post',
+    generateBundle(_, bundle) {
+      const files = ['index.html', ...Object.keys(bundle).filter(file => /^assets\/.*\.(js|css)$/.test(file)).sort()];
+      const index = bundle['index.html'];
+      if (index?.type !== 'asset') throw new Error('Missing HTML entry for local campaigns');
+      const version = createHash('sha256').update(index.source).update(JSON.stringify(files)).digest('hex');
+      const worker = readFileSync(new URL('./scripts/offline-worker.js', import.meta.url), 'utf8');
+      this.emitFile({ type: 'asset', fileName: 'offline.js',
+        source: `const shellVersion = '${version}', shellFiles = ${JSON.stringify(files)};\n${worker}` });
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
   const remoteApi = loadEnv(mode, projectRoot, 'VITE_').VITE_CAMPAIGN_API_ORIGIN;
   if (remoteApi?.trim()) httpsOrigin(remoteApi);
   const base = normalizeBase(process.env.VITE_BASE_PATH ?? (mode === 'production' ? '/room-factory-ar/' : '/'));
   return {
     base,
-    plugins: [xrDevAssets(), campaignServer(base)],
+    plugins: [xrDevAssets(), campaignServer(base), offlineShell()],
     server: {
       host: '0.0.0.0',
       port: 5173,

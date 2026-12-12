@@ -1,3 +1,4 @@
+import type { RosterCommand, SwapOffer } from './interseason';
 import type { RecipeId } from '../core/types';
 import type { CampaignState, Faction, Inventory, Player } from './model';
 import type { ProjectSite } from './projects';
@@ -16,6 +17,8 @@ export interface FactoryPolicy {
   charge: number;
   salvage?: FactorySalvage;
   interruptible?: string[];
+  flow?: { minute: number; taken: Inventory; sent: number }[];
+  receipts?: { minute: number; vehicle: string; cargo: Inventory }[];
   outputLog?: { minute: number; units: number }[];
   status?: { supply: number; demand: number; cooling: number; brownout: boolean; shed?: string[] };
 }
@@ -44,8 +47,11 @@ export interface World {
   loans: Loan[];
   policies: Insurance[];
   achievements: Record<string, string[]>;
+  seasonAwards?: Record<string, string[]>;
+  swaps?: SwapOffer[];
   report?: SeasonReport;
-  archive: { season: number; winner: Faction | null; duration: number; report?: SeasonReport }[];
+  archive: { season: number; winner: Faction | null; duration: number; report?: SeasonReport;
+    profiles?: Record<string, { faction: Faction; awards: string[] }> }[];
 }
 export type WorldCommand =
   | { action: 'operation'; sector: number }
@@ -74,11 +80,11 @@ export type WorldCommand =
   | { action: 'insurance' | 'reserve-contract'; contract: string }
   | { action: 'recall'; vehicle: string }
   | { action: 'rebase'; vehicle: string; to: string }
-  | { action: 'municipal-order' }
+  | { action: 'municipal-order'; season: number; cycle: number }
   | ({ action: 'outpost-contract'; sector: number } & SupplyOrder)
   | ({ action: 'project-contract'; project: ProjectId } & SupplyOrder)
   | { action: 'next'; weeks: number }
-  | { action: 'switch-faction'; faction: Faction };
+  | RosterCommand;
 
 export function createWorld(): World {
   return {
@@ -110,7 +116,11 @@ export function factoryPolicy(player: Player): FactoryPolicy {
 export function recordAchievement(state: CampaignState, playerId: string, title: string): void {
   if (!state.world) return;
   const earned = state.world.achievements[playerId] ??= [];
-  if (!earned.includes(title)) earned.push(title);
+  if (!earned.includes(title)) {
+    earned.push(title);
+    const awards = state.world.seasonAwards ??= {};
+    (awards[playerId] ??= []).push(title);
+  }
 }
 
 export const hasMaterials = (stock: Inventory, need: Inventory): boolean =>

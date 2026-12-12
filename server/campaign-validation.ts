@@ -6,7 +6,7 @@ import { CampaignError } from '../src/campaign/engine';
 import { EQUIPMENT, PROJECTS, RESEARCH, TRANSPORT } from '../src/campaign/content';
 import type { WorldCommand } from '../src/campaign/world-model';
 import { FRONT_BATCH_LIMIT } from '../src/campaign/front';
-import { GOODS, MODULES, isGood } from '../src/campaign/model';
+import { GOODS, MODULES, PLAN_LIMIT, isGood } from '../src/campaign/model';
 
 export function record(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) invalid();
@@ -139,7 +139,9 @@ function parseWorld(input: unknown): WorldCommand {
       return { action: 'recall', vehicle: str(value.vehicle) };
     case 'rebase':
       return { action: 'rebase', vehicle: str(value.vehicle), to: str(value.to) };
-    case 'municipal-order': return { action: 'municipal-order' };
+    case 'municipal-order':
+      return { action: 'municipal-order', season: integer(value.season, 1, Number.MAX_SAFE_INTEGER),
+        cycle: integer(value.cycle, 0, Number.MAX_SAFE_INTEGER) };
     case 'outpost-contract':
     case 'project-contract': {
       if (!isGood(value.good)) invalid();
@@ -150,6 +152,11 @@ function parseWorld(input: unknown): WorldCommand {
     }
     case 'next':
       return { action: 'next', weeks: integer(value.weeks, 2, 4) };
+    case 'offer-swap':
+      return { action: value.action, season: integer(value.season, 2, Number.MAX_SAFE_INTEGER), target: str(value.target) };
+    case 'accept-swap':
+    case 'cancel-swap':
+      return { action: value.action, season: integer(value.season, 2, Number.MAX_SAFE_INTEGER), offer: str(value.offer) };
     case 'switch-faction':
       if (value.faction !== 'foundry' && value.faction !== 'relay') invalid();
       return { action: 'switch-faction', faction: value.faction };
@@ -161,10 +168,25 @@ export function parseCampaignCommand(input: unknown): CampaignCommand {
   const value = record(input);
   switch (value.type) {
     case 'world': return { type: 'world', command: parseWorld(value.command) };
+    case 'stop-plan': return { type: 'stop-plan', proposal: str(value.proposal) };
+    case 'supply-plan': {
+      if (!Array.isArray(value.legs) || value.legs.length < 2 || value.legs.length > PLAN_LIMIT) invalid();
+      const legs = value.legs.map(item => {
+        const leg = record(item);
+        if (!isGood(leg.good)) invalid();
+        return { drone: str(leg.drone), from: str(leg.from), to: str(leg.to), good: leg.good,
+          quantity: integer(leg.quantity, 1, 1024), contract: leg.contract === null ? null : str(leg.contract) };
+      });
+      return { type: 'supply-plan', legs, deadline: integer(value.deadline, 1, Number.MAX_SAFE_INTEGER),
+        budget: integer(value.budget, 0, 1000000) };
+    }
     case 'vote': return { type: 'vote', proposal: str(value.proposal), approve: bool(value.approve) };
-    case 'start':
+    case 'launch': return { type: 'launch', season: integer(value.season, 1, Number.MAX_SAFE_INTEGER) };
+    case 'start': return { type: 'start' };
     case 'commission':
-      return { type: value.type };
+      if (value.source === undefined) return { type: 'commission' };
+      if (value.source !== 'factory' && value.source !== 'hub') invalid();
+      return { type: 'commission', source: value.source };
     case 'edit':
       return { type: 'edit', revision: integer(value.revision, 0, Number.MAX_SAFE_INTEGER), command: parseEdit(value.command) };
     case 'port':

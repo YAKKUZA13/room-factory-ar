@@ -52,10 +52,16 @@ export interface Player {
   starterBlueprint?: StarterBlueprint;
   revision: number;
   lastActiveMinute?: number;
+  received?: Inventory;
+  /** Actual skipped simulation ticks, independent of the next owner heartbeat. */
+  offline?: { skipped: number; through: number };
+  commandReceipt?: { serial: number; id: string; digest: string };
   ports: string[];
   produced: Inventory;
   contribution?: Contribution;
   policy?: FactoryPolicy;
+  /** Single checkpoint of the solo workshop's current objective, never a turn history. */
+  rivalPlan?: { goal: string; deficit: number; since: number; reason?: string };
 }
 
 export interface Member {
@@ -80,10 +86,38 @@ export interface Contract {
   supplier?: string;
   requestedSupplier?: string;
   collateral?: number;
-  municipal?: { cycle: number; freightAllowance: number; freightSpent: number };
+  /** Local cooperative jobs only. Retained across reloads, including interrupted raw-material trips. */
+  cooperative?: {
+    status: string;
+    lithium: number;
+    freight: number;
+    inputLimit?: number;
+    shipped?: number;
+    deliveryFee?: number;
+    holdLot?: boolean;
+  };
+  municipal?: { cycle: number; introductory?: boolean; freightAllowance: number; freightSpent: number; released?: number; returned?: number };
+}
+
+export const PLAN_LIMIT = 6;
+export interface SupplyLeg {
+  drone: string;
+  from: string;
+  to: string;
+  good: Good;
+  quantity: number;
+  contract: string | null;
+}
+
+export interface SupplyCommand {
+  type: 'supply-plan';
+  legs: SupplyLeg[];
+  budget: number;
+  deadline: number;
 }
 
 export interface Route {
+  planId?: string;
   from: string;
   to: string;
   cargo: Inventory;
@@ -92,6 +126,7 @@ export interface Route {
   contract: string | null;
   operator: string;
   backhaul?: Inventory;
+  waitingSince?: number;
 }
 
 export interface Drone {
@@ -104,8 +139,12 @@ export interface Drone {
   vehicle?: TransportId;
   recalled?: boolean;
   inboundTo?: string;
+  returningOrder?: string;
+  emptyReturnOperator?: string;
   pendingHome?: string;
   flight?: FlightStop[];
+  /** A bounded receipt survives a one-off route being cleared on acceptance. */
+  lastUnload?: { minute: number; warehouse: string; cargo: Inventory; contract?: string; returning: boolean };
   pickupAt?: number;
   waitingFor?: string | null;
   cargo: Inventory;
@@ -155,13 +194,18 @@ export interface CampaignView extends Omit<CampaignState, 'players' | 'nextId' |
   players: Member[];
   player: Player;
   minuteMs: number;
+  catchUpTo?: number;
+  supplyNeeds?: { good: Good; quantity: number }[];
   rivalFactories: Partial<Record<number, number>>;
 }
 
 export type CampaignCommand =
   | { type: 'world'; command: WorldCommand }
   | FactionVoteCommand
+  | SupplyCommand
+  | { type: 'stop-plan'; proposal: string }
   | { type: 'start' }
+  | { type: 'launch'; season: number }
   | { type: 'edit'; revision: number; command: FactoryCommand }
   | { type: 'port'; building: string; enabled: boolean }
   | { type: 'route'; drone: string; from: string; to: string; cargo: Inventory; repeat: boolean; batteryBelow: number | null; contract: string | null; backhaul?: Inventory }
@@ -169,7 +213,7 @@ export type CampaignCommand =
   | { type: 'divert'; drone: string; to: string }
   | { type: 'contract'; good: Good; quantity: number; price: number; hours: number; supplier?: string }
   | { type: 'lithium'; quantity: number }
-  | { type: 'commission' }
+  | { type: 'commission'; source?: 'factory' | 'hub' }
   | { type: 'module'; module: Module };
 
 export const hubId = (faction: Faction): string => `${faction}-hub`;

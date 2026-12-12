@@ -16,7 +16,7 @@ export function loadReservation(store: Warehouse, id: string): Inventory | undef
 }
 
 export function usesContractReservation(contract: Contract): boolean {
-  return !!(contract.requestedSupplier || contract.municipal || contract.project);
+  return !!(contract.requestedSupplier || contract.municipal || contract.project || contract.cooperative?.holdLot);
 }
 
 export function moveReservedCargo(store: Warehouse, source: string, target: string, cargo: Inventory): boolean {
@@ -43,13 +43,21 @@ export function releaseReservation(store: Warehouse, id: string): void {
   if (cargo) transferMaterials(store.stock, cargo, 1);
 }
 
+export function releaseOrderReservation(store: Warehouse, order: Contract, key: string): void {
+  const amount = store.reservations?.[key]?.[order.good] ?? 0;
+  if (order.municipal && amount) order.municipal.released = (order.municipal.released ?? 0) + amount;
+  releaseReservation(store, key);
+}
+
 export function releaseRouteReservations(state: CampaignState, drone: Drone): void {
   if (!drone.route) return;
   const { from, to, contract: contractId } = drone.route;
   const source = state.warehouses.find(store => store.id === from);
   const target = state.warehouses.find(store => store.id === to);
-  const contract = state.contracts.find(order => order.id === contractId && usesContractReservation(order) && order.deadline > state.minute);
-  if (source && contract && source.faction === drone.faction) {
+  const contract = state.contracts.find(order => order.id === contractId && usesContractReservation(order));
+  if (source && contract && contract.deadline <= state.minute) {
+    releaseOrderReservation(source, contract, drone.id);
+  } else if (source && contract && source.faction === drone.faction) {
     const cargo = loadReservation(source, drone.id);
     if (cargo) transferMaterials((source.reservations![contract.id] ??= {}), cargo, 1);
   } else if (source) {

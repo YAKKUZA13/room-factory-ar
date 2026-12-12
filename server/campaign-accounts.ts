@@ -1,5 +1,4 @@
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
-import { passwordMaximum } from '../src/campaign/auth';
 
 export interface CampaignAccount {
   id: string;
@@ -7,6 +6,7 @@ export interface CampaignAccount {
   salt: string;
   hash: string;
   kdf?: 'scrypt-v2';
+  trainingCompletedAt?: number;
 }
 
 export interface CampaignSession {
@@ -15,16 +15,6 @@ export interface CampaignSession {
 }
 
 const sessionLifetime = 30 * 24 * 60 * 60 * 1000;
-
-export function normalizeLogin(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const login = value.normalize('NFKC').trim().toLowerCase();
-  return /^[\p{L}\p{N}][\p{L}\p{N}._-]{2,31}$/u.test(login) ? login : undefined;
-}
-
-export function validPassword(value: unknown): value is string {
-  return typeof value === 'string' && value.length >= 10 && value.length <= passwordMaximum;
-}
 
 function hashPassword(password: string, salt: string, legacy = false): Promise<Buffer> {
   return new Promise((resolve, reject) => {

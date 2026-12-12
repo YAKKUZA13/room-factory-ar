@@ -9,6 +9,7 @@ export class CanvasInputController {
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: CanvasInputCallbacks;
   private dragEnabled = false;
+  private readonly pointers = new Set<number>();
   private active: {
     id: number;
     startX: number;
@@ -29,10 +30,17 @@ export class CanvasInputController {
   }
 
   setDragEnabled(enabled: boolean): void {
+    this.cancel();
     this.dragEnabled = enabled;
   }
 
+  cancel(): void {
+    this.active = null;
+    this.pointers.clear();
+  }
+
   dispose(): void {
+    this.cancel();
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
@@ -42,6 +50,8 @@ export class CanvasInputController {
 
   private handlePointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
+    this.pointers.add(event.pointerId);
+    if (this.pointers.size > 1 || !event.isPrimary) { this.active = null; return; }
     this.active = {
       id: event.pointerId,
       startX: event.clientX,
@@ -68,6 +78,8 @@ export class CanvasInputController {
   };
 
   private handlePointerUp = (event: PointerEvent): void => {
+    this.pointers.delete(event.pointerId);
+    if (event.defaultPrevented) { this.active = null; return; }
     const active = this.active;
     if (!active || active.id !== event.pointerId) return;
     this.active = null;
@@ -81,6 +93,7 @@ export class CanvasInputController {
   };
 
   private handlePointerCancel = (event: PointerEvent): void => {
+    this.pointers.delete(event.pointerId);
     if (this.active?.id !== event.pointerId) return;
     this.active = null;
     this.callbacks.onDragEnd?.();

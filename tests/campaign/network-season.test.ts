@@ -1,3 +1,5 @@
+import { seasonProgress } from '../../src/campaign/strategy';
+import { seasonPanel } from '../../src/campaign/strategy-ui';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,7 +39,7 @@ function addMaterials(stock: Inventory, materials: Inventory): void {
   }
 }
 
-it('runs a 4v4 campaign over HTTP from registration through a contested win and season reset', async () => {
+it('checks 4v4 HTTP protocol through victory and reset with pre-stocked drone, research and elevator materials', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'room-factory-network-season-'));
   const file = join(directory, 'campaign.json');
   const campaign = createCampaign();
@@ -321,8 +323,12 @@ it('runs a 4v4 campaign over HTTP from registration through a contested win and 
     const captured = await advance(nextCycle());
     expect(sectorAt(captured, [0, 0])).toMatchObject({ owner: 'foundry', held: 1 });
     expect(captured.ended).toBe(false);
+    expect(seasonProgress(captured,'foundry')).toMatchObject({held:2,eligible:false});
+    expect(seasonPanel(captured)).toContain('2/3');
     const won = await advance(nextCycle());
     expect(won).toMatchObject({ ended: true, winner: 'foundry' });
+    expect(seasonProgress(won,'foundry')).toMatchObject({held:3,eligible:true});
+    expect(seasonPanel(won)).toContain('3/3');
     for (const position of strategic) {
       const sector = sectorAt(won, position);
       expect(sector.owner).toBe('foundry');
@@ -346,10 +352,10 @@ it('runs a 4v4 campaign over HTTP from registration through a contested win and 
     });
 
     const next = worldCommand({ action: 'next', weeks: 2 });
-    expect((await request('command', next, relay[0])).status).toBe(400);
-    const ballot = (await command(host, next)).factionProposals!.at(-1)!;
+    const ballot = (await command(relay[0], next)).factionProposals!.at(-1)!;
+    expect((await request('command', next, host)).status).toBe(400);
     expect(ballot.status).toBe('pending');
-    for (const account of [foundry[1], foundry[2], relay[0], relay[1]]) {
+    for (const account of [foundry[1], foundry[2], foundry[3], relay[1]]) {
       const waiting = await vote(account, ballot.id);
       expect(waiting).toMatchObject({ ended: true, winner: 'foundry', minute: won.minute });
       expect(waiting.world!.season).toBe(1);

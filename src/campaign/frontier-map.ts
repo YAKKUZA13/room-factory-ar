@@ -1,21 +1,24 @@
+import { journeyPanel } from './journey';
+import { clearOldRoute, readRouteEdit, saveRouteEdit, type Draft } from './route-draft';
+import { vehicleIcon, vehiclePortrait } from '../render/transport-art';
+import { unitNumber, vehicleLabel, vehicleStatus } from './vehicle-labels';
+import { deliveryPane, type DeliveryLesson } from './delivery-lesson';
 import { ITEM_LABELS } from '../core/recipes';
 import { FIELD_KIND, TRANSPORT } from './content';
 import { canWithdrawCargo, PLOTS_PER_PARK } from './factory-sites';
 import { createMapScene, mapIcon } from './map-scene';
 import { cargoSize, factoryId, hubId, isGood, warehouseLoad, type CampaignCommand, type CampaignView, type Drone, type Good, type Inventory, type Warehouse } from './model';
-import { municipalFreightBalance } from './municipal';
+import { municipalReview } from './municipal-ui';
+import { assignmentLabel, dispatchTimeline, vehiclePicker } from './dispatch-ui';
+import { vehicleBallot } from './governance';
+import { hasMaterials } from './world-model';
+import { municipalJob } from './municipal';
 import { usesContractReservation } from './reservations';
-import { departureBlock, estimateTrip, hasRoom, routeInRange } from './transport';
+import { freightPlan } from './transport';
 import { materialList, option, safe, sectorDetails } from './world-ui';
-
-export const VEHICLE_STATUS: Record<Drone['phase'], string> = {
-  idle: 'Готов к рейсу', pickup: 'Едет за грузом', outbound: 'Груз в пути', blocked: 'Ожидает разгрузки', returning: 'Возвращается',
-  'return-blocked': 'Ожидает разгрузки обратного груза', repositioning: 'Меняет базу', charging: 'Заряжается', maintenance: 'На обслуживании',
-};
 
 type Stage = 'fleet' | 'from' | 'to' | 'cargo' | 'divert';
 type CargoSide = 'cargo' | 'backhaul';
-interface Draft { from: string | null; to: string | null; cargo: Inventory; backhaul: Inventory; repeat: boolean; threshold: string; contract: string }
 const emptyDraft = (): Draft => ({ from: null, to: null, cargo: {}, backhaul: {}, repeat: false, threshold: '', contract: '' });
 
 function stock(store: Warehouse): string {
@@ -28,7 +31,8 @@ function stock(store: Warehouse): string {
       ${mapIcon('depot')}<div><strong>${safe(materialList(cargo))}</strong><small>Резерв · ${safe(id)}</small></div></article>`).join('')}`;
 }
 
-export function mountFrontierMap(host: HTMLElement, dispatch: (command: CampaignCommand) => Promise<boolean | 'proposal'>) {
+export function mountFrontierMap(host: HTMLElement, dispatch: (command: CampaignCommand) => Promise<boolean | 'proposal'>,
+  network: boolean, replaceLocation: (hash:string) => void) {
   host.className = 'frontier-map';
   host.innerHTML = `<div class="frontier-stage"></div>
     <aside class="frontier-sidebar" aria-label="Командный планшет">
@@ -42,6 +46,9 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
   const feedback = host.querySelector<HTMLElement>('.frontier-feedback')!;
   const sidebar = host.querySelector<HTMLElement>('.frontier-sidebar')!;
   let view: CampaignView | undefined;
+  let lesson: DeliveryLesson | undefined;
+  let municipalId = '';
+  let focusStep = '';
   let sector = -1;
   let depot: string | null = null;
   let drone: string | null = null;
@@ -49,6 +56,7 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
   let stage: Stage = 'fleet';
   let draft = emptyDraft();
   let locked = false;
+  let pendingFeedback = '';
   let lastMarkup = '';
   let lastSeason: number | undefined;
   let advancedOpen = false;
@@ -56,7 +64,14 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
   const cargoPick: Record<CargoSide, string> = { cargo: '', backhaul: '' };
   const scene = createMapScene(host.querySelector<HTMLElement>('.frontier-stage')!, data => {
     if (!view) return;
-    if (data.aircraft) selectDrone(data.aircraft);
+    if (lesson) {
+      if (stage === 'to' && data.depot === lesson.hub.id) selectStore(data.depot);
+      else if (stage === 'to') setFeedback('Получатель УЧ-1 — сборочный хаб. Выберите его метку или кнопку в списке.');
+      return;
+    }
+    closeMunicipal();
+    if (data.roster) { drone = null; pickStage('fleet'); }
+    else if (data.aircraft) { selectDrone(data.aircraft); mapLocation(data.aircraft); scene.focusVehicle(data.aircraft); }
     else if (data.depot) selectStore(data.depot);
     else if (data.locate && stage === 'fleet') selectStore(data.locate);
     else if (data.region !== undefined || data.locate) {
@@ -82,6 +97,7 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
   });
 
   function setFeedback(message: string): void {
+    pendingFeedback = '';
     feedback.hidden = !message;
     feedback.textContent = message;
   }
@@ -92,6 +108,17 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
 
   function vehicleFor(): Drone | undefined {
     return view?.drones.find(vehicle => vehicle.id === drone);
+  }
+
+  function rememberDraft() {
+    if (view && drone && !lesson && !municipalId && (stage === 'cargo' || stage === 'from' || stage === 'to')) {
+      saveRouteEdit(view,network,{ stage, drone, draft });
+    }
+  }
+
+  function mapLocation(id?:string) {
+    if (lesson || municipalId || location.hash && !location.hash.startsWith('#territory')) return;
+    replaceLocation(id ? '#territory/vehicle/' + encodeURIComponent(id) : '#territory');
   }
 
   function selectDrone(id: string): void {
@@ -110,7 +137,8 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
 
   function selectStore(id: string): void {
     const location = storeFor(id);
-    if (!location) return;
+    if (!location || lesson && (stage !== 'to' || id !== lesson.hub.id)) return;
+    if (stage === 'to' && id === draft.from) { setFeedback('Выберите другой склад для разгрузки.'); return; }
     if (stage === 'from' && !canWithdraw(location)) {
       setFeedback('С личного склада отправляет его владелец. Можно оформить прямой заказ.');
       return;
@@ -134,16 +162,102 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
       draft.contract = '';
       cargoPick.backhaul = '';
       stage = 'cargo';
+      if (lesson) {
+        draft.contract = lesson.contract.id;
+        draft.cargo = { plate: lesson.reserved };
+      }
     } else if (stage === 'divert') {
       void submit({ type: 'divert', drone: drone!, to: id }, 'Транспорт перенаправлен.');
     } else if (stage === 'fleet') {
       mode = 'territory';
+      drone = null;
+      draft = emptyDraft();
+      mapLocation();
     }
+    draw();
+    if (!lesson && stage === 'cargo' && draft.from && draft.to) {
+      scene.focusDelivery(draft.from, draft.to);
+      context.scrollTop = 0;
+    }
+  }
+
+  function closeMunicipal(): void {
+    if (!municipalId) return;
+    municipalId = '';
+    if (location.hash.startsWith('#territory/municipal/')) replaceLocation('#territory');
+    draft = emptyDraft();
+    stage = 'fleet';
+    setFeedback('');
     draw();
   }
 
-  function openLogistics(id?: string): void {
-    if (id) selectDrone(id);
+  function openMunicipal(encodedId: string): void {
+    if (!view?.world || lesson) return;
+    const job = municipalJob(view);
+    if (!job.order || encodeURIComponent(job.order.id) !== encodedId) {
+      closeMunicipal();
+      location.hash = 'exchange/municipal';
+      return;
+    }
+    municipalId = job.order.id;
+    mode = 'logistics';
+    stage = 'fleet';
+    const { source, hub, choices, vehicles } = job;
+    depot = source?.id ?? null;
+    sector = source?.sector ?? sector;
+    drone = choices[0]?.drone.id ?? vehicles[0]?.id ?? null;
+    draft = { ...emptyDraft(), from: depot, to: hub?.id ?? null, contract: municipalId, cargo: job.cargo };
+    setFeedback('');
+    draw();
+    if (source && hub) scene.focusDelivery(source.id, hub.id);
+    context.scrollTop = 0;
+    context.tabIndex = -1;
+    context.focus({ preventScroll: true });
+    sidebar.scrollIntoView({ block: 'center', behavior: 'instant' });
+  }
+
+  function reviseDispatch(encodedId: string): void {
+    if (!view || lesson) return;
+    const proposal = view.factionProposals?.find(item => encodeURIComponent(item.id) === encodedId && item.author === view!.player.id);
+    const command = proposal?.command;
+    if (command?.type === 'route') prepareDispatch(command, true);
+  }
+
+  function prepareDispatch(command: Extract<CampaignCommand, { type: 'route' }>, revision = false): void {
+    if (!view || lesson) return;
+    closeMunicipal();
+    const available = view.drones.find(entry => entry.id === command.drone && !assignmentLabel(view!, entry))
+      ?? view.drones.find(entry => !assignmentLabel(view!, entry));
+    if (!available) { openLogistics(); setFeedback('Нет свободного транспорта. Дождитесь освобождения борта.'); return; }
+    drone = available.id;
+    mode = 'logistics';
+    draft = { from: command.from, to: command.to, contract: command.contract ?? '', cargo: { ...command.cargo },
+      backhaul: { ...command.backhaul }, threshold: String(command.batteryBelow ?? ''), repeat: command.repeat };
+    stage = 'cargo';
+    mapLocation();
+    setFeedback(revision ? 'Проверьте борт, груз и сроки. Потребуется новое голосование.'
+      : 'Проверьте груз и стоимость.' + (network ? ' Для отправки нужно 51% голосов всей фракции.' : ''));
+    depot = command.from;
+    sector = storeFor(depot)?.sector ?? sector;
+    draw();
+    scene.focusDelivery(command.from, command.to);
+    context.scrollTop = 0;
+    context.tabIndex = -1;
+    context.focus({ preventScroll: true });
+    sidebar.scrollIntoView({ block: 'center', behavior: 'instant' });
+  }
+
+  function openLogistics(id?: string, plan = false): void {
+    if (id && view) {
+      selectDrone(id);
+      const unit = vehicleFor();
+      if (unit && plan && view.startedAt !== null && !view.ended && !assignmentLabel(view,unit)) pickStage('from');
+      scene.focusVehicle(id);
+      context.scrollTop = 0;
+      context.tabIndex = -1;
+      context.focus({ preventScroll:true });
+      host.scrollIntoView({ block:'start', behavior:'instant' });
+    }
     else {
       mode = 'logistics';
       draw();
@@ -168,6 +282,7 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
   function pickStage(next: Stage): void {
     mode = 'logistics';
     stage = next;
+    if (next === 'from' || next === 'to' || next === 'fleet') mapLocation();
     storeSearch = '';
     setFeedback('');
     draw();
@@ -200,42 +315,55 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
 
   function pane(): string {
     if (!view?.world) return '';
+    if (lesson) {
+      const { source, hub, vehicle } = lesson;
+      return deliveryPane(lesson, stage, () => cargoPane(source, hub, vehicle, TRANSPORT[vehicle.vehicle ?? 'cargo'][1]));
+    }
+    if (municipalId) {
+      const job = municipalJob(view);
+      return `<button class="frontier-back" type="button" data-map-action="all-fleet">← Флот</button>
+        ${municipalReview(view, job, drone, locked, network)}
+        <a class="municipal-back" href="#exchange/municipal">К муниципальным заказам</a>`;
+    }
     const selected = view.world.sectors.find(entry => entry.id === sector) ?? view.world.sectors.find(entry => entry.kind === 'base' && entry.owner === view!.player.faction)!;
     sector = selected.id;
     if (mode === 'territory') {
       const currentDepot = storeFor(depot);
       const owner = currentDepot && view.players.find(member => factoryId(member.id) === currentDepot.id);
       return `<div class="frontier-kicker"><span>${FIELD_KIND[selected.kind]}</span><span>Q${selected.q} / R${selected.r}</span></div>
-        ${sectorDetails(view, selected)}
-        ${view.rivalFactories[sector] ? `<p>Заводов другой фракции · ${view.rivalFactories[sector]}</p>` : ''}
-        ${selected.owner === view.player.faction || view.warehouses.some(store => store.sector === sector) ? storePicker() : ''}
-        ${currentDepot ? `${stock(currentDepot)}${view.startedAt !== null && !view.ended ? `<div class="campaign-row">
+        ${currentDepot ? `<h3>${safe(currentDepot.label)}</h3>${view.startedAt !== null && !view.ended ? `<div class="campaign-row">
           ${canWithdraw(currentDepot) ? '<button type="button" class="btn btn--primary" data-map-action="send-from">Отправить груз</button>'
             : owner ? `<a class="btn btn--primary" href="#market" data-order-supplier="${safe(owner.id)}">Заказать у завода</a>` : ''}
           <button type="button" class="btn" data-map-action="send-to">Привезти груз</button>
-          ${currentDepot.park !== undefined ? `<a class="btn" href="#exchange" data-market-depot="${safe(currentDepot.id)}">Рынок промпарка</a>` : ''}</div>` : ''}` : ''}`;
+          ${currentDepot.park !== undefined ? `<a class="btn" href="#exchange" data-market-depot="${safe(currentDepot.id)}">Рынок промпарка</a>` : ''}</div>` : ''}${stock(currentDepot)}` : ''}
+        ${sectorDetails(view, selected)}
+        ${view.rivalFactories[sector] ? `<p>Заводов другой фракции · ${view.rivalFactories[sector]}</p>` : ''}
+        ${selected.owner === view.player.faction || view.warehouses.some(store => store.sector === sector) ? storePicker() : ''}`;
     }
     const vehicle = vehicleFor();
     const active = view.startedAt !== null && !view.ended;
     if (stage === 'fleet' || !vehicle) {
       if (vehicle) {
-        const from = storeFor(vehicle.route?.from ?? vehicle.flight?.[0]?.warehouse ?? null);
-        const to = storeFor(vehicle.route?.to ?? vehicle.flight?.at(-1)?.warehouse ?? null);
-        const eta = Math.max(0, vehicle.until - view.minute);
+        const ballot = vehicleBallot(view, vehicle.id, vehicle.faction);
         const canDivert = vehicle.phase === 'blocked' || vehicle.phase === 'return-blocked';
         return `<button type="button" class="frontier-back" data-map-action="all-fleet">← Флот</button>
-          <div class="frontier-vehicle-name">${mapIcon(vehicle.vehicle === 'train' ? 'train' : 'drone')}<h3>${safe(vehicle.id)}</h3></div>
-          <p class="frontier-state">${vehicle.phase === 'idle' && vehicle.route ? 'В очереди' : VEHICLE_STATUS[vehicle.phase]}${eta ? ` · ${eta} мин` : ''}</p>
+          <div class="frontier-vehicle-name">${vehiclePortrait(vehicle.vehicle ?? 'cargo')}
+            <div><small>${safe(unitNumber(vehicle))}</small><h3>${TRANSPORT[vehicle.vehicle ?? 'cargo'][0]}</h3></div></div>
+          ${journeyPanel(view,vehicle)}
           ${vehicle.waitingFor ? `<p class="frontier-warning">${safe(vehicle.waitingFor)}</p>` : ''}
-          ${from && to ? `<p>${safe(from.label)} → ${safe(to.label)}</p>` : ''}
-          ${cargoSize(vehicle.cargo) ? `<p>${safe(materialList(vehicle.cargo))}</p>` : ''}
-          ${active && vehicle.phase === 'idle' && !vehicle.route ? '<button type="button" class="btn btn--primary" data-map-action="plan">Спланировать рейс</button>' : ''}
+          <p>База · ${safe(storeFor(vehicle.home)?.label ?? 'Недоступна')}<br>
+            Загрузка · ${cargoSize(vehicle.cargo)} из ${TRANSPORT[vehicle.vehicle ?? 'cargo'][1]} ед.${cargoSize(vehicle.cargo) ? ' · ' + safe(materialList(vehicle.cargo)) : ''}</p>
+          ${ballot ? `<p class="frontier-warning">${safe(assignmentLabel(view, vehicle))}. Выберите другой борт${ballot.plan ? '.' : ' или дождитесь решения.'}</p>
+            <a class="btn" href="#votes/${encodeURIComponent(ballot.id)}">${ballot.plan ? 'К плану' : 'К голосованию'}</a>` : ''}
+          ${active && vehicle.phase === 'idle' && !vehicle.route && !ballot ? '<button type="button" class="btn btn--primary" data-map-action="plan">Спланировать рейс</button>' : ''}
+          ${active && vehicle.route && !vehicle.recalled && (vehicle.phase === 'outbound' || vehicle.phase === 'blocked')
+            ? '<button type="button" class="btn" data-map-action="recall">Вернуть груз отправителю</button>' : ''}
           ${active && canDivert ? '<button type="button" class="btn btn--primary" data-map-action="divert">Выбрать другой склад</button>' : ''}
           ${active && vehicle.route && (vehicle.route.repeat || vehicle.phase === 'idle' || vehicle.phase === 'pickup') ? `<button type="button" class="btn" data-map-action="cancel-route">${vehicle.phase === 'idle' || vehicle.phase === 'pickup' ? 'Отменить забор груза' : 'Остановить повторы'}</button>` : ''}`;
       }
       return `<h3>Транспорт</h3>${!active ? '<p>Рейсы доступны в активном сезоне.</p>' : ''}
         <div class="frontier-roster">${view.drones.map(entry => `<button type="button" data-map-drone="${safe(entry.id)}">
-          ${mapIcon(entry.vehicle === 'train' ? 'train' : 'drone')}<span><strong>${safe(entry.id)}</strong><small>${entry.waitingFor ? 'В очереди' : VEHICLE_STATUS[entry.phase]}</small></span>
+          ${vehicleIcon(entry.vehicle ?? 'cargo')}<span><strong>${safe(vehicleLabel(entry))}</strong><small>${entry.phase === 'idle' ? safe(assignmentLabel(view!, entry) || vehicleStatus(entry)) : vehicleStatus(entry)}</small></span>
           <b>${TRANSPORT[entry.vehicle ?? 'cargo'][1]} ед.</b></button>`).join('') || '<p>Флот пуст.</p>'}</div>`;
     }
     const from = storeFor(draft.from);
@@ -244,42 +372,58 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
     const title = stage === 'from' ? 'Где забрать груз?' : stage === 'to' ? 'Куда доставить?' : stage === 'divert' ? 'Куда перенаправить?' : 'Груз рейса';
     const route = `<div class="frontier-itinerary"><button type="button" data-map-action="from"><i>1</i> ${from ? safe(from.label) : 'Отправление'}</button>
       <button type="button" data-map-action="to" ${from ? '' : 'disabled'}><i>2</i> ${to ? safe(to.label) : 'Назначение'}</button></div>`;
-    return `<button type="button" class="frontier-back" data-map-action="cancel-draft">← ${safe(vehicle.id)}</button>
+    return `<button type="button" class="frontier-back" data-map-action="cancel-draft">← ${safe(vehicleLabel(vehicle))}</button>
       <h3>${title}</h3>
-      ${stage === 'divert' ? '' : route}
+      ${stage === 'divert' ? '' : vehiclePicker(view, vehicle) + route}
+      ${stage === 'cargo' && (!from || !to) ? '<p class="frontier-warning">Склад недоступен. Выберите новые точки маршрута.</p>' : ''}
       ${stage !== 'cargo' ? storePicker() : ''}
       ${stage === 'cargo' && from && to ? cargoPane(from, to, vehicle, slots) : ''}`;
   }
 
   function cargoPane(from: Warehouse, to: Warehouse, vehicle: Drone, slots: number): string {
     const state = view!;
-    const quote = estimateTrip(state, vehicle, from, to);
-    const inRange = quote.inRange;
+    const order = state.contracts.find(entry => entry.id === draft.contract);
+    const plan = freightPlan(state, vehicle, from, to, draft.cargo, state.player.id, order);
+    const quote = plan.trip;
     const amount = cargoSize(draft.cargo);
-    const threshold = draft.threshold ? Number(draft.threshold) : null;
     const contracts = state.contracts.filter(contract => from.id === factoryId(state.player.id) && contract.to !== from.id
       && contract.buyer !== state.player.id && (!contract.supplier || contract.supplier === state.player.id)
       && (!usesContractReservation(contract) || contract.supplier === state.player.id && from.reservations?.[contract.id])
       && contract.deadline > state.minute && contract.accepted < contract.quantity && (contract.to ?? hubId(state.player.faction)) === to.id);
     const direct = contracts.find(contract => contract.id === draft.contract && usesContractReservation(contract));
-    const credits = direct?.municipal ? municipalFreightBalance(direct.municipal) : direct ? Infinity : state.player.factory.credits;
-    const warning = departureBlock(state, vehicle, from, to, draft.cargo, credits, threshold, direct?.id);
+    if (lesson && direct) {
+      return `<div class="frontier-quote"><span><b>${quote.minutes}</b> игр. мин</span><span>Тариф <b>${quote.fee}</b> кр.</span>
+        <span>Груз <b data-cargo-total>${amount}/${slots}</b></span></div>
+        <form class="frontier-manifest">
+          <input type="hidden" name="contract" value="${safe(direct.id)}">
+          <strong>${safe(direct.id)} · Пластины × ${amount}</strong>
+          <small>Рейс оплачивает муниципалитет. После приёмки вы получите ${amount * direct.price} кр.</small>
+          <p class="frontier-warning" data-departure-warning hidden></p>
+          <p class="frontier-warning" data-arrival-warning hidden>В хабе сейчас мало места.</p>
+          <button type="submit" class="btn btn--primary" data-dispatch-button data-lesson-focus>Отправить транспорт</button>
+        </form>`;
+    }
     const breakdown = quote.surcharges.map(({ label, credits }) => `<li>${safe(label)} <b>+${credits} кр.</b></li>`).join('');
     return `<div class="frontier-quote">${quote.connected ? `<span><b>${quote.minutes}</b> мин</span><span><b>${quote.fee}</b> кр.</span>
       ${quote.fuel ? `<span><b>${quote.fuel}</b> топл.</span>` : ''}` : '<span>Маршрут недоступен</span>'}<span><b data-cargo-total>${amount}/${slots}</b> груз</span></div>
+      <p class="dispatch-payer">Плательщик · ${plan.payer}${network ? ' · одобрение 51%' : ''}</p>
+      <small>${({air:'Воздух',ground:'Автодороги',rail:'Железная дорога'})[quote.loaded.mode]}${from.sector === to.sector ? ' · внутри сектора' : ''}${quote.connected && !breakdown ? ' · без надбавок за риск и объезд' : ''}</small>
+      ${dispatchTimeline(state.minute, quote, order, network)}
       ${breakdown ? `<ul class="frontier-quote-breakdown" aria-label="Расчёт цены рейса"><li>Базовый тариф <b>${quote.baseFee} кр.</b></li>${breakdown}</ul>` : ''}
       <form class="frontier-manifest">
         ${contracts.length ? `<label>Контракт<select name="contract" aria-label="Контракт"><option value="">Без контракта</option>
           ${contracts.map(contract => option(contract.id, `${contract.id} · ${ITEM_LABELS[contract.good]}`)).join('')}</select></label>` : ''}
-        ${cargoRows('cargo', direct ? from.reservations?.[direct.id] ?? {} : from.stock, slots)}
-        ${direct ? `<p>${direct.municipal ? 'Перевозку оплачивает муниципалитет.' : 'Перевозку оплачивает заказчик.'} В рейс идёт зарезервированная партия.</p>` : `<details data-map-options ${advancedOpen ? 'open' : ''}><summary>Обратный груз и условия</summary>
+        ${direct ? `<div class="frontier-cargo-row dispatch-reserved" data-cargo-side="cargo">
+          <span>${ITEM_LABELS[direct.good]} · в резерве ${from.reservations?.[direct.id]?.[direct.good] ?? 0}</span>
+          <input name="cargo-count" data-good="${direct.good}" aria-label="Количество: ${ITEM_LABELS[direct.good]}" type="number" min="1"
+            max="${Math.min(slots, from.reservations?.[direct.id]?.[direct.good] ?? 0)}" value="${draft.cargo[direct.good] ?? 0}" required>
+        </div>` : `${cargoRows('cargo', from.stock, slots)}<details data-map-options ${advancedOpen ? 'open' : ''}><summary>Обратный груз и условия</summary>
           ${canWithdraw(to) ? cargoRows('backhaul', to.stock, slots) : ''}
           <label><input type="checkbox" name="repeat" ${draft.repeat ? 'checked' : ''}> Повторять маршрут</label>
           <label>Вылет при запасе батарей ниже <input name="threshold" type="number" min="1" max="2048" placeholder="Любой" value="${safe(draft.threshold)}"></label>
         </details>`}
-        <p class="frontier-warning" data-departure-warning ${(amount || !inRange) && warning ? '' : 'hidden'}>${warning ? safe(warning) : ''}</p>
-        <p class="frontier-warning" data-arrival-warning ${amount && !hasRoom(to, draft.cargo) ? '' : 'hidden'}>В пункте назначения сейчас мало места. Борт будет ждать разгрузки.</p>
-        <button type="submit" class="btn btn--primary" data-dispatch-button ${amount && inRange && !locked ? '' : 'disabled'}>${locked ? 'Подтверждение…' : warning ? 'Поставить рейс в очередь' : 'Отправить транспорт'}</button>
+        <p class="frontier-warning" role="status" data-departure-warning hidden></p>
+        <button type="submit" class="btn btn--primary" data-dispatch-button disabled>Отправить транспорт</button>
       </form>`;
   }
 
@@ -305,32 +449,38 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
     if (!total || !from || !to || !vehicle || !view || stage !== 'cargo') return;
     const capacity = TRANSPORT[vehicle.vehicle ?? 'cargo'][1];
     const amount = cargoSize(draft.cargo);
-    const direct = view.contracts.find(contract => contract.id === draft.contract && usesContractReservation(contract));
-    const credits = direct?.municipal ? municipalFreightBalance(direct.municipal) : direct ? Infinity : view.player.factory.credits;
-    const oversize = amount > Math.min(capacity, to.capacity) || cargoSize(draft.backhaul) > Math.min(capacity, from.capacity);
+    const order = view.contracts.find(entry => entry.id === draft.contract);
+    const plan = freightPlan(view, vehicle, from, to, draft.cargo, view.player.id, order, Number(draft.threshold) || null);
+    const conflict = assignmentLabel(view, vehicle);
     total.textContent = `${amount}/${capacity}`;
-    const blocker = oversize ? 'Превышена вместимость транспорта или склада.'
-      : departureBlock(view, vehicle, from, to, draft.cargo, credits,
-        draft.threshold ? Number(draft.threshold) : null, direct?.id);
+    const problem = conflict ? `${conflict}. Выберите другой борт или дождитесь освобождения.`
+      : draft.contract && (!order || order.deadline <= view.minute || order.accepted >= order.quantity
+        || order.supplier && order.supplier !== view.player.id) ? 'Заказ больше недоступен. Выберите новый маршрут.'
+      : amount > Math.min(capacity, to.capacity) || cargoSize(draft.backhaul) > Math.min(capacity, from.capacity)
+        ? 'Превышена вместимость транспорта или склада.'
+      : order && amount && (!draft.cargo[order.good] || draft.cargo[order.good]! > order.quantity - order.accepted)
+        ? 'Проверьте товар и остаток заказа.'
+      : network && !hasMaterials(to.stock, draft.backhaul) ? 'На складе не хватает обратного груза.'
+      : !plan.trip.inRange || order || (network && (plan.blocked || !plan.room)) ? plan.reason : null;
     const warning = context.querySelector<HTMLElement>('[data-departure-warning]')!;
-    const inRange = routeInRange(view, vehicle, from, to);
-    warning.hidden = (!amount && inRange) || !blocker;
-    warning.textContent = blocker ?? '';
-    context.querySelector<HTMLElement>('[data-arrival-warning]')!.hidden = !amount || oversize || hasRoom(to, draft.cargo);
+    const queued = !problem && plan.reason;
+    warning.hidden = !problem && (!amount || !queued);
+    warning.textContent = problem || (queued ? `${queued} Очередь действует не дольше одного цикла.` : '');
     const submit = context.querySelector<HTMLButtonElement>('[data-dispatch-button]')!;
-    submit.disabled = !amount || oversize || locked || !inRange;
-    submit.textContent = locked ? 'Подтверждение…' : blocker ? 'Поставить рейс в очередь' : 'Отправить транспорт';
+    submit.disabled = !amount || !!problem || locked;
+    submit.textContent = locked ? 'Подтверждение…' : queued ? 'Поставить рейс в очередь' : 'Отправить транспорт';
   }
 
   function draw(): void {
     if (!view?.world) return;
+    rememberDraft();
     const result = pane();
     if (lastMarkup !== result) {
       const current = document.activeElement;
       if (current instanceof HTMLInputElement && context.contains(current) && current.name === 'map-store-search'
         && result.includes('data-map-search-results')) {
         context.querySelector('[data-map-search-results]')!.innerHTML = storeList();
-        scene.update(view, { sector, depot, drone, from: draft.from, to: draft.to });
+        scene.update(view, { sector, depot, drone, choosing: stage === 'from' || stage === 'to' || stage === 'divert', from: draft.from, to: draft.to });
         return;
       }
       const focused = current instanceof HTMLInputElement && context.contains(current) && current.name === 'cargo-count'
@@ -338,7 +488,7 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
       if (focused && current instanceof HTMLInputElement) {
         // Keep the active quantity editing session intact while the server refreshes stocks.
         refreshCargoSummary();
-        scene.update(view, { sector, depot, drone, from: draft.from, to: draft.to });
+        scene.update(view, { sector, depot, drone, choosing: stage === 'from' || stage === 'to' || stage === 'divert', from: draft.from, to: draft.to });
         return;
       }
       const unitDrafts = Array.from(context.querySelectorAll<HTMLFormElement>('.frontier-unit-form'), form => {
@@ -349,8 +499,14 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
           focused: form.contains(current) && current instanceof HTMLElement ? current.getAttribute('name') : null,
         };
       });
+      const consequences = context.querySelector('.sector-strategy details[open]') && context.querySelector('.frontier-kicker')?.textContent;
       lastMarkup = result;
+      const municipalFocus = municipalId && current instanceof HTMLElement && context.contains(current)
+        && current.closest('.municipal-review') ? current.tagName : undefined;
       context.innerHTML = result;
+      if (consequences && context.querySelector('.frontier-kicker')?.textContent === consequences)
+        context.querySelector('.sector-strategy details')?.setAttribute('open','');
+      if (municipalFocus) context.querySelector<HTMLElement>(`.municipal-review ${municipalFocus}`)?.focus({ preventScroll: true });
       for (const form of context.querySelectorAll<HTMLFormElement>('.frontier-unit-form')) {
         const nextSector = new FormData(form).get('sector');
         const saved = unitDrafts.find(draft => draft.action === form.dataset.worldForm && draft.sector === nextSector);
@@ -373,7 +529,17 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
       tab.setAttribute('aria-pressed', String(tab.dataset.mapMode === mode));
     }
     refreshCargoSummary();
-    scene.update(view, { sector, depot, drone, from: draft.from, to: draft.to });
+    scene.update(view, { sector, depot, drone, choosing: stage === 'from' || stage === 'to' || stage === 'divert', from: draft.from, to: draft.to,
+      lesson: lesson && { source: lesson.source.id, hub: lesson.hub.id, choosing: stage === 'to' } });
+    if (lesson) {
+      const step = lesson.phase === 'reserved' ? stage : lesson.phase === 'accepted' ? 'accepted' : 'flight';
+      if (focusStep !== step) {
+        focusStep = step;
+        const target = context.querySelector<HTMLElement>('[data-lesson-focus]');
+        target?.focus({ preventScroll: true });
+        target?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      }
+    }
   }
 
   async function submit(command: CampaignCommand, confirmation: string): Promise<void> {
@@ -384,8 +550,16 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
       const ok = await dispatch(command);
       if (ok) {
         stage = 'fleet';
-        draft = emptyDraft();
-        setFeedback(ok === 'proposal' ? 'Задание ждёт решения фракции.' : confirmation);
+        if (!municipalId) draft = emptyDraft();
+        if (command.type === 'route' && !municipalId && !lesson && view) {
+          saveRouteEdit(view,network);
+          mapLocation(command.drone);
+          scene.focusVehicle(command.drone);
+        }
+        setFeedback(lesson || municipalId ? '' : ok === 'proposal' ? 'Задание ждёт решения фракции.' : confirmation);
+        if (!municipalId && ok === 'proposal' && command.type === 'route' && view) {
+          pendingFeedback = vehicleBallot(view, command.drone, view.player.faction)?.id ?? '';
+        }
       }
     } finally {
       locked = false;
@@ -397,23 +571,44 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
     const button = (event.target as Element).closest<HTMLButtonElement>('button');
     if (!button) return;
     const { mapMode, mapDrone, mapStore, mapAction, mapRemove } = button.dataset;
-    if (mapMode) { mode = mapMode; if (mode === 'territory') stage = 'fleet'; draw(); }
-    else if (mapDrone) selectDrone(mapDrone);
-    else if (mapStore) selectStore(mapStore);
+    if (municipalId && (mapMode || mapAction)) closeMunicipal();
+    if (mapMode) {
+      mode = mapMode;
+      if (mode === 'territory') {
+        stage = 'fleet';
+        mapLocation();
+      }
+      draw();
+    }
+    else if (mapDrone) { selectDrone(mapDrone); mapLocation(mapDrone); scene.focusVehicle(mapDrone); }
+    else if (mapStore) {
+      selectStore(mapStore);
+      const region = view?.world?.sectors[sector];
+      if (!lesson && region && stage !== 'cargo') {
+        scene.focusSector(region,depot);
+        if (mode === 'territory') host.scrollIntoView({block:'start',behavior:'instant'});
+      }
+    }
     else if (mapRemove && isGood(mapRemove)) {
       const side = button.closest<HTMLElement>('[data-cargo-side]')!.dataset.cargoSide as CargoSide;
       delete draft[side][mapRemove];
       draw();
     } else if (mapAction === 'all-fleet') { drone = null; pickStage('fleet'); }
-    else if (mapAction === 'cancel-draft') { draft = emptyDraft(); pickStage('fleet'); }
+    else if (mapAction === 'cancel-draft') {
+      draft = emptyDraft();
+      if (lesson) depot = lesson.source.id;
+      else if (view) saveRouteEdit(view,network);
+      pickStage('fleet');
+    }
     else if (mapAction === 'send-from' || mapAction === 'send-to') {
-      const available = view?.drones.find(entry => entry.phase === 'idle' && !entry.route);
+      const available = lesson?.vehicle ?? view?.drones.find(entry => !assignmentLabel(view!, entry));
       if (!available || view?.startedAt === null || view?.ended) { setFeedback('Нет свободного транспорта для нового рейса.'); return; }
       drone = available.id;
       draft = mapAction === 'send-from' ? { ...emptyDraft(), from: depot } : { ...emptyDraft(), to: depot };
       pickStage(mapAction === 'send-from' ? 'to' : 'from');
     } else if (mapAction === 'plan') { draft = emptyDraft(); pickStage('from'); }
     else if (mapAction === 'from' || mapAction === 'to' || mapAction === 'divert') pickStage(mapAction);
+    else if (mapAction === 'recall' && drone) void submit({ type: 'world', command: { action: 'recall', vehicle: drone } }, 'Груз возвращается отправителю.');
     else if (mapAction === 'cancel-route' && drone) void submit({ type: 'cancel-route', drone }, 'Маршрут обновлён.');
     else if (mapAction === 'add-cargo') {
       const group = button.closest<HTMLElement>('[data-cargo-side]')!;
@@ -440,11 +635,19 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
       draft.threshold = input.value;
       refreshCargoSummary();
     }
+    rememberDraft();
   });
   host.addEventListener('change', event => {
     const element = event.target as HTMLInputElement;
-    if (element.name === 'cargo-item') cargoPick[element.closest<HTMLElement>('[data-cargo-side]')!.dataset.cargoSide as CargoSide] = element.value;
-    else if (element.name === 'repeat') draft.repeat = element.checked;
+    if (element.name === 'dispatch-vehicle') {
+      drone = element.value;
+      draw();
+      context.querySelector<HTMLSelectElement>('[name=dispatch-vehicle]')?.focus({ preventScroll: true });
+    } else if (element.name === 'municipal-vehicle' && municipalId) {
+      drone = element.value;
+      draw();
+    } else if (element.name === 'cargo-item') cargoPick[element.closest<HTMLElement>('[data-cargo-side]')!.dataset.cargoSide as CargoSide] = element.value;
+    else if (element.name === 'repeat') { draft.repeat = element.checked; rememberDraft(); }
     else if (element.name === 'contract') {
       const previous = view?.contracts.find(contract => contract.id === draft.contract && usesContractReservation(contract));
       draft.contract = element.value;
@@ -459,8 +662,10 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
         if (direct && store && vehicle) {
           draft.cargo[direct.good] = Math.min(store.reservations?.[direct.id]?.[direct.good] ?? 0, TRANSPORT[vehicle.vehicle ?? 'cargo'][1]);
         }
-        draw();
       }
+      draw();
+      context.querySelector<HTMLSelectElement>('[name=contract]')?.focus({ preventScroll: true });
+      if (direct) context.querySelector('[data-dispatch-button]')?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
     }
   });
   host.addEventListener('toggle', event => {
@@ -468,9 +673,23 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
   }, true);
   host.addEventListener('submit', event => {
     const form = event.target as HTMLFormElement;
+    if (form.matches('.municipal-review')) {
+      event.preventDefault();
+      if (!view || locked) return;
+      const { order, source, hub, choices, cargo } = municipalJob(view);
+      if (!source || !hub || !order || order.id !== municipalId || !drone || !choices.some(entry => entry.drone.id === drone)) {
+        setFeedback('Проверьте резерв, срок и доступность транспорта.');
+        return;
+      }
+      void submit({ type: 'route', drone, from: source.id, to: hub.id, contract: order.id,
+        cargo, repeat: false, batteryBelow: null }, '');
+      return;
+    }
     if (!form.matches('.frontier-manifest')) return;
     event.preventDefault();
     if (!drone || !draft.from || !draft.to) return;
+    refreshCargoSummary();
+    if (form.querySelector('[data-dispatch-button]:disabled')) return;
     const data = new FormData(form);
     const vehicle = vehicleFor();
     if (!vehicle) return;
@@ -489,8 +708,21 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
     'Маршрут назначен. Состояние рейса отображается на карте.');
   });
   return {
-    update(latest: CampaignView) {
-      if (lastSeason !== undefined && lastSeason !== latest.world?.season) {
+    update(latest: CampaignView, delivery?: DeliveryLesson) {
+      const enteringLesson = !lesson && delivery;
+      lesson = delivery;
+      if (pendingFeedback) {
+        const proposal = latest.factionProposals?.find(entry => entry.id === pendingFeedback);
+        if (!proposal || proposal.status !== 'pending' || proposal.expiresMinute <= latest.minute) {
+          setFeedback(proposal?.reason ?? (proposal?.status === 'declined' ? 'Рейс отклонён.' : ''));
+        }
+      }
+      if (view && (lastSeason !== latest.world?.season || view.player.id !== latest.player.id || view.player.faction !== latest.player.faction)) {
+        lastSeason = undefined;
+        municipalId = '';
+        storeSearch = '';
+        advancedOpen = false;
+        cargoPick.cargo = cargoPick.backhaul = '';
         draft = emptyDraft(); drone = null; depot = null; stage = 'fleet'; setFeedback('');
       }
       if (lastSeason !== latest.world?.season) {
@@ -499,11 +731,47 @@ export function mountFrontierMap(host: HTMLElement, dispatch: (command: Campaign
         sector = personal?.sector ?? -1;
         mode = 'territory';
       }
+      if (lastSeason === undefined || latest.ended && !view?.ended) clearOldRoute(latest, network);
+      const edit = lastSeason === undefined && !lesson && (!location.hash || location.hash === '#territory')
+        ? readRouteEdit(latest,network) : undefined;
+      if (edit) {
+        ({ draft, drone, stage } = edit);
+        mode = 'logistics';
+        depot = draft.from ?? draft.to;
+        advancedOpen = !!(draft.threshold || draft.repeat || cargoSize(draft.backhaul));
+        setFeedback('Черновик восстановлен. Проверьте стоимость и наличие груза.');
+      }
       lastSeason = latest.world?.season;
       view = latest;
+      if (municipalId) {
+        const job = municipalJob(latest);
+        if (job.order?.id !== municipalId) {
+          const redirect = location.hash.startsWith('#territory/municipal/');
+          closeMunicipal();
+          if (redirect) location.hash = 'exchange/municipal';
+        } else if (job.vehicles.length) {
+          drone = job.vehicles[0]!.id;
+        }
+      }
+      if (lesson) {
+        mode = 'logistics';
+        drone = lesson.vehicle.id;
+        depot = lesson.source.id;
+        if (lesson.phase !== 'reserved' || enteringLesson) {
+          stage = 'fleet';
+          draft = emptyDraft();
+          setFeedback('');
+        }
+      }
       draw();
+      if (edit && draft.from && draft.to) scene.focusDelivery(draft.from,draft.to);
+      if (enteringLesson) scene.focusDelivery(enteringLesson.source.id, enteringLesson.hub.id);
     },
     openLogistics,
+    prepareDispatch,
+    reviseDispatch,
+    openMunicipal,
+    closeMunicipal,
     openSector,
   };
 }

@@ -5,7 +5,7 @@ import { createInitialFactoryState } from '../../src/core/initial-world';
 import { debugState } from './helpers';
 
 test('campaign construction keeps the draft until the server confirms the move', async ({ page, isMobile }) => {
-  test.skip(isMobile, 'One workshop acknowledgement scenario is sufficient.');
+  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
   const campaign = createCampaign();
   const player = joinCampaign(campaign, 'workshop-ack', 'Технолог', 'foundry', 'airframe');
   player.factory = { ...createInitialFactoryState(), factoryId: player.id };
@@ -34,9 +34,11 @@ test('campaign construction keeps the draft until the server confirms the move',
     window.__ROOM_FACTORY_DEBUG__!.getCellScreenPoint(4, 4),
     window.__ROOM_FACTORY_DEBUG__!.getCellScreenPoint(6, 4),
   ]);
-  await page.mouse.click(position[0]!.x, position[0]!.y);
+  const select = (point: { x: number; y: number }) => isMobile
+    ? page.touchscreen.tap(point.x, point.y) : page.mouse.click(point.x, point.y);
+  await select(position[0]!);
   await page.getByTestId('inspector-move').click();
-  await page.mouse.click(position[1]!.x, position[1]!.y);
+  await select(position[1]!);
   const confirm = page.getByTestId('tool-confirm');
   const pending = page.getByText('Ожидает подтверждения сервера', { exact: true });
   const success = page.getByText('Постройка перемещена', { exact: true });

@@ -14,6 +14,11 @@ const _quaternion = new THREE.Quaternion();
 const _forward = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
 
+export function isTableSurface(hit: RigidPose): boolean {
+  const normal = _up.clone().applyQuaternion(new THREE.Quaternion(...hit.quaternion).normalize());
+  return normal.y >= 0.9 && hit.position.every(Number.isFinite);
+}
+
 /**
  * Free placement state: a horizontal podium in front of the camera. Hit tests
  * are only a hint; the user can always adjust height, yaw and scale.
@@ -49,9 +54,7 @@ export class PlacementController {
   }
 
   setFromHitTest(hit: RigidPose, camera: THREE.Camera): RigidPose {
-    // Reject non-horizontal hits (walls) but keep the reported height.
-    const normal = _up.clone().applyQuaternion(new THREE.Quaternion(...hit.quaternion));
-    if (normal.y < 0.55) return this.setFromCamera(camera);
+    if (!isTableSurface(hit)) return this.getPose() ?? this.setFromCamera(camera);
     camera.getWorldDirection(_forward);
     _forward.y = 0;
     if (_forward.lengthSq() < 1e-6) _forward.set(0, 0, -1);

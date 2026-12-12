@@ -26,7 +26,7 @@ test('a project site opens on the map and its delivered stock enables module ins
   await page.goto('?campaign=map#projects');
 
   const project = page.locator('#projects-list article').filter({ has: page.getByRole('heading', { name: PROJECTS.mobile[0] }) });
-  await expect(project.locator('progress')).toHaveAttribute('value', '0');
+  await expect(project.locator('.campaign-project-progress progress')).toHaveAttribute('value', '0');
   const siteSector = project.locator('[data-world-form="project-site"] [name="sector"]');
   await expect(siteSector).toBeVisible();
   await siteSector.selectOption(String(sector.id));
@@ -43,6 +43,6 @@ test('a project site opens on the map and its delivered stock enables module ins
   site.stock = { ...PROJECTS.mobile[2][0] };
   await page.goto('?campaign=map#projects');
   await project.getByRole('button', { name: 'Установить модуль' }).first().click();
-  await expect(project.locator('progress')).toHaveAttribute('value', '1');
+  await expect(project.locator('.campaign-project-progress progress')).toHaveAttribute('value', '1');
   await expect(project.getByText('Установлен', { exact: true })).toBeVisible();
 });

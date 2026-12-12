@@ -1,0 +1,153 @@
+import { expect, test, type Page } from '@playwright/test';
+import { parseCampaignCommand } from '../../server/campaign-validation';
+import { advanceCampaign, applyCampaignCommand, campaignView, CampaignError, createCampaign, joinCampaign, warehouse } from '../../src/campaign/engine';
+import { applyGovernedCampaignCommand } from '../../src/campaign/governance';
+import { hubId } from '../../src/campaign/model';
+import { projectWarehouse } from '../../src/campaign/projects';
+import { isCenter, isGoal } from '../../src/campaign/strategy';
+import { updateFrontMinute } from '../../src/campaign/front';
+
+async function fixture(page:Page, mobile:boolean) {
+  await page.setViewportSize(mobile ? {width:390,height:844} : {width:1440,height:900});
+  const state = createCampaign();
+  const builder = joinCampaign(state,'builder','Инженер','foundry','airframe');
+  joinCampaign(state,'rival','Соперник','relay','controller');
+  const start = Date.now();
+  applyCampaignCommand(state,builder,{type:'start'},start);
+  const view = () => campaignView(state,state.players.find(p=>p.id===builder.id)!,60_000);
+  await page.addInitScript(()=>sessionStorage.setItem('room-factory-campaign-key','a'.repeat(43)));
+  await page.route('**/api/campaign/status',route=>route.fulfill({json:{enabled:true}}));
+  await page.route('**/api/campaign/identity',route=>route.fulfill({json:{login:'builder'}}));
+  await page.route('**/api/campaign/state*',route=>route.fulfill({json:view()}));
+  await page.route('**/api/campaign/command',route=>{
+    applyGovernedCampaignCommand(state,state.players.find(p=>p.id===builder.id)!,parseCampaignCommand(route.request().postDataJSON()),
+      start+state.minute*60000,applyCampaignCommand,CampaignError);
+    return route.fulfill({json:view()});
+  });
+  const refresh = async (minute:number)=>{
+    advanceCampaign(state,start+minute*60000,60000);
+    await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  };
+  return {state,world:state.world!,builder,start,refresh};
+}
+
+test('project shortage, treasury quote, confirmed order and return to the same module',async ({page,isMobile},info)=>{
+  const {state,world,builder,start}=await fixture(page,isMobile);
+  world.technologies.foundry.push('mobile-plants');
+  const sector = world.sectors.find(s=>s.owner==='foundry' && s.kind!=='base')!;
+  applyCampaignCommand(state,builder,{type:'world',command:{action:'project-site',project:'mobile',sector:sector.id}},start);
+  const store = projectWarehouse(state,'foundry','mobile')!;
+  store.stock.steel = 3;
+  store.projectModules=[2];
+  const before = world.treasury.foundry;
+  await page.goto('?campaign=map#projects');
+  await expect(page.locator('[data-site-art]')).toHaveCount(6);
+  await page.screenshot({path:info.outputPath('projects.png'),scale:'css'});
+  await page.locator('[data-site-art=mobile]').click();
+  const need = page.locator('[data-need=steel]');
+  await expect(need).toHaveAttribute('data-missing','19');
+  await page.screenshot({path:info.outputPath('module.png'),scale:'css'});
+  await need.click();
+  const form = page.locator('[data-world-form=project-contract]');
+  await expect(form.locator('[name=quantity]')).toHaveValue('19');
+  await expect(form.locator('[data-cost]')).toContainText('228');
+  await expect(form.locator('[data-cost]')).toContainText('51%');
+  await expect(form.locator('button')).toBeInViewport();
+  await page.screenshot({path:info.outputPath('quote.png'),scale:'css'});
+  await form.locator('button').click();
+  const back = page.locator('#campaign-contracts [href="#projects/mobile"]');
+  await expect(back).toBeInViewport();
+  expect(state.contracts).toHaveLength(1);
+  expect(state.contracts[0]).toMatchObject({to:store.id,good:'steel',quantity:19,factionFunds:true});
+  expect(state.world!.treasury.foundry).toBe(before-228);
+  await page.screenshot({path:info.outputPath('order.png'),scale:'css'});
+  await back.click();
+  await expect(page.locator('[data-project-detail=mobile]')).toBeInViewport();
+  await expect(need).toHaveCount(0);
+  await expect(page.locator('.component a[href^="#market/"]')).toContainText('0/19');
+  await page.getByRole('link',{name:'Стройплощадка на карте'}).click();
+  const marker = page.locator(`[data-depot="${store.id}"] .project-art`);
+  await expect(marker.locator('[data-installed=true]')).toHaveCount(1);
+  const caption = page.locator(`[data-depot="${store.id}"] .frontier-depot-label`);
+  await expect(caption).toHaveText('Мобильный комплекс');
+  await expect(caption).toBeInViewport({ratio:1});
+  await page.screenshot({path:info.outputPath('site.png'),scale:'css'});
+});
+
+test('server cycle updates map goals and leads through the elevator branch to a real trial',async ({page,isMobile},info)=>{
+  const {state,world,refresh}=await fixture(page,isMobile);
+  const center=world.sectors.find(isCenter)!;
+  for (const s of world.sectors.filter(s=>isGoal(s)&&s!==center).slice(0,2)) {
+    s.owner='foundry';
+    s.held=2;
+  }
+  center.owner='foundry';
+  center.held=1;
+  state.minute=359;
+  const hub=warehouse(state,hubId('foundry'));
+  Object.assign(hub.stock,{gears:6,'programmable-board':5});
+  await page.goto('?campaign=map#territory');
+  const summary=page.locator('#season-goals summary');
+  await expect(summary).toContainText('2/3');
+  await refresh(360);
+  await expect(summary).toContainText('3/3');
+  const mark=page.locator('#campaign-map [data-sector="'+center.id+'"][data-goal]');
+  await expect(mark).toHaveAttribute('data-goal','2');
+  await summary.click();
+  await page.screenshot({path:info.outputPath('season.png'),scale:'css'});
+  await page.locator('#season-goals a[href="#territory/'+center.id+'"]').click();
+  world.front={marches:[],sectors:{[center.id]:{units:{foundry:2,relay:1}}}};
+  updateFrontMinute(state);
+  await refresh(361);
+  await expect(mark).toHaveAttribute('aria-label',/Оспаривается/);
+  await expect(summary).toContainText('2/3');
+  await expect(page.locator('#campaign-map [data-adjacent=true]')).toHaveCount(6);
+  await page.screenshot({path:info.outputPath('sector.png'),scale:'css'});
+  await summary.click();
+  await page.locator('#season-goals a[href="#projects/elevator"]').click();
+  await page.locator('[data-project-detail=elevator] a[href="#research/orbital-assembly"]').click();
+  await expect(page.locator('.tech-detail h3')).toHaveText('Орбитальная сборка');
+  await expect(page.locator('[name=tech-goal]')).toHaveValue('orbital-assembly');
+  console.log('Unfiltered branch height',await page.locator('#research').evaluate(el=>el.scrollHeight));
+  await page.screenshot({path:info.outputPath('branch.png'),scale:'css'});
+  await page.getByRole('button',{name:/К ближайшему шагу/}).click();
+  await expect(page.locator('.tech-detail h3')).toHaveText('Метрология');
+  await page.locator('[name=tech-query]').fill('метрол');
+  await page.locator('[name=tech-status]').selectOption('ready');
+  await expect(page.locator('.tech-node')).toHaveCount(1);
+  const height = await page.locator('#research').evaluate(el=>el.scrollHeight);
+  console.log('Research height',height);
+  expect(height).toBeLessThan(1800);
+  await page.screenshot({path:info.outputPath('research.png'),scale:'css'});
+  await page.locator('[data-world=research]').click();
+  await expect(page.locator('.tech-node')).toHaveCount(0);
+  await page.locator('[name=tech-status]').selectOption('');
+  await expect(page.locator('.tech-detail')).toContainText('До окончания испытания 30 мин');
+  await refresh(391);
+  await expect(page.locator('.tech-detail')).toContainText('доступна всей фракции');
+  expect(state.world!.technologies.foundry).toContain('metrology');
+});
+
+test('a shared order goes to the ballot before treasury debit and links back to the project',async ({page,isMobile},info)=>{
+  const {state,world,builder,start}=await fixture(page,isMobile);
+  joinCampaign(state,'supplier','Поставщик','foundry','battery');
+  world.technologies.foundry.push('mobile-plants');
+  const sector = world.sectors.find(s=>s.owner==='foundry' && s.kind!=='base')!;
+  applyCampaignCommand(state,builder,{type:'world',command:{action:'project-site',project:'mobile',sector:sector.id}},start);
+  const before = world.treasury.foundry;
+  await page.goto('?campaign=map#projects/mobile');
+  await page.locator('[data-need=steel]').click();
+  await page.locator('[data-world-form=project-contract] button').click();
+  const pending = page.locator('[data-proposal-status=pending]');
+  await expect(pending).toBeInViewport();
+  await expect(pending).toContainText('За 1 из 2');
+  await expect(page.locator('.campaign-message')).toBeHidden();
+  await expect(pending.locator('h3')).toBeInViewport({ratio:1});
+  await expect(pending).toContainText('Потери при утрате сектора');
+  expect(state.world!.treasury.foundry).toBe(before);
+  expect(state.contracts).toHaveLength(0);
+  await page.screenshot({path:info.outputPath('ballot.png'),scale:'css'});
+  await pending.getByRole('link',{name:'К стройплощадке'}).click();
+  await expect(page.locator('.component').filter({hasText:'Сталь'})).toContainText('Заявка на голосовании');
+  await expect(page.locator('[data-need=steel]')).toHaveCount(0);
+});

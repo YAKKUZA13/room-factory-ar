@@ -1,9 +1,10 @@
 import { ITEM_LABELS } from '../core/recipes';
+import { EXCHANGE_DELIVERY_MINUTES } from './content';
 import { parkIsOpen } from './factory-sites';
 import { factoryId, hubId, warehouseLoad, type CampaignState, type Contract, type Player, type Warehouse } from './model';
 import { municipalOffer } from './municipal';
 import { projectWarehouse } from './projects';
-import { moveReservedCargo, releaseReservation, reserveCargo } from './reservations';
+import { moveReservedCargo, releaseOrderReservation, releaseReservation, reserveCargo, usesContractReservation } from './reservations';
 import { hasMaterials, recordAchievement, transferMaterials, type WorldCommand } from './world-model';
 
 export class WorldError extends Error {}
@@ -97,7 +98,7 @@ export function operationalMarket(state: CampaignState, player: Player, command:
       }
       const collateral = Math.ceil(contract.quantity * contract.price / 10);
       check(player.factory.credits >= collateral, 'Недостаточно денег для обеспечения поставки.');
-      if (contract.requestedSupplier || contract.project) {
+      if (usesContractReservation(contract)) {
         check(reserveCargo(store, contract.id, { [contract.good]: contract.quantity }), 'Для подтверждения заказа нужна вся партия на складе.');
       }
       player.factory.credits -= collateral;
@@ -119,15 +120,16 @@ export function operationalMarket(state: CampaignState, player: Player, command:
       return true;
     }
     case 'municipal-order': {
-      const { good, quantity, price, cycle, deadline, freightAllowance, active, claimed, remaining, cost } = municipalOffer(state, player);
+      const { good, quantity, price, season, cycle, deadline, freightAllowance, active, claimed, introductory, funded } = municipalOffer(state, player);
+      check(command.cycle === cycle && command.season === season, 'Предложение устарело. Проверьте условия нового цикла.');
       check(active, 'Муниципальные заказы доступны в активной кампании.');
       check(!claimed, 'Ваш завод уже принял муниципальный заказ в этом цикле.');
-      check(remaining >= cost, 'Муниципальный бюджет этого цикла исчерпан.');
+      check(funded, 'Муниципальный бюджет этого цикла исчерпан.');
       const id = `М-${state.nextId}`;
       check(store.faction === player.faction && reserveCargo(store, id, { [good]: quantity }), 'Нужна готовая партия на вашем складе.');
       state.nextId++;
       state.contracts.push({ id, buyer: `municipal-${player.faction}`, faction: player.faction, good, quantity, price,
-        accepted: 0, deadline, to: hub.id, supplier: player.id, municipal: { cycle, freightAllowance, freightSpent: 0 } });
+        accepted: 0, deadline, to: hub.id, supplier: player.id, municipal: { cycle, freightAllowance, freightSpent: 0, ...(introductory ? { introductory } : {}) } });
       publish(state, `Муниципальный заказ ${id} · ${ITEM_LABELS[good]} × ${quantity} в «${hub.label}».`, player.faction);
       return true;
     }
@@ -161,7 +163,7 @@ function clearBook(state: CampaignState): void {
       } else {
         seller.factory.credits += price * amount;
         state.purchases.push({ id: `Б-${state.nextId++}`, to: hubId(buyer.faction), quantity: amount,
-          arrives: state.minute + 20, good: ask.good });
+          arrives: state.minute + EXCHANGE_DELIVERY_MINUTES, good: ask.good });
         publish(state, `Биржа: ${ITEM_LABELS[ask.good]} × ${amount} по ${price} кр.`, buyer.faction);
         if (price * amount >= 250) recordAchievement(state, seller.id, 'Системно значимое предприятие');
       }
@@ -195,10 +197,15 @@ export function closeInactiveParkOrders(state: CampaignState): void {
 export function settleContract(state: CampaignState, contract: Contract): void {
   if (contract.municipal) {
     const supplier = state.warehouses.find(store => store.id === factoryId(contract.supplier ?? ''));
-    if (supplier) releaseReservation(supplier, contract.id);
+    if (supplier) {
+      // While waiting for pickup the lot is still on the same shelf, under the vehicle's id.
+      const keys = [contract.id, ...state.drones.filter(drone => drone.route?.contract === contract.id
+        && drone.route.from === supplier.id).map(drone => drone.id)];
+      for (const key of keys) releaseOrderReservation(supplier, contract, key);
+    }
     return;
   }
-  const reservedBy = contract.requestedSupplier ?? (contract.project ? contract.supplier : undefined);
+  const reservedBy = contract.requestedSupplier ?? (usesContractReservation(contract) ? contract.supplier : undefined);
   if (reservedBy) releaseReservation(warehouseFor(state, factoryId(reservedBy)), contract.id);
   const buyer = state.players.find(player => player.id === contract.buyer);
   if (!buyer) throw new Error('Не найден заказчик.');
@@ -213,7 +220,8 @@ export function settleContract(state: CampaignState, contract: Contract): void {
     contract.collateral = 0;
   }
   if (refund && state.world && contract.factionFunds) {
-    publish(state, `Госзаказ ${contract.id} сорван. В бюджет вернулось ${refund} кр., склад всё ещё ждёт ${ITEM_LABELS[contract.good]}.`, buyer.faction);
+    publish(state, lostSite ? `Площадка потеряна. Заказ ${contract.id} закрыт, в казну вернулось ${refund} кр.`
+      : `Госзаказ ${contract.id} сорван. В бюджет вернулось ${refund} кр., склад всё ещё ждёт ${ITEM_LABELS[contract.good]}.`, buyer.faction);
     recordAchievement(state, buyer.id, 'Министр дефицита');
   }
   if (contract.factionFunds && state.world) state.world.treasury[buyer.faction] += refund;

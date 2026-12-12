@@ -1,3 +1,4 @@
+import { campaignLobby } from '../src/campaign/lobby';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -12,10 +13,10 @@ import { assignExistingPlots, ensureParkDepots } from '../src/campaign/factory-s
 import { applyGovernedCampaignCommand, GovernanceError } from '../src/campaign/governance';
 import { FACTIONS, ROLES, CAMPAIGN_MINUTES, type CampaignState, type CampaignView, type Player } from '../src/campaign/model';
 import { campaignCursorHeader, campaignSyncHeader, diffCampaignView, type CampaignSync } from '../src/campaign/sync';
-import { checkPassword, makeAccount, newSession, normalizeLogin, validPassword, type CampaignAccount, type CampaignSession } from './campaign-accounts';
+import { checkPassword, makeAccount, newSession, type CampaignAccount, type CampaignSession } from './campaign-accounts';
 import { parseCampaignCommand, record } from './campaign-validation';
 import { verifyTrainingProof } from '../src/campaign/training';
-import { campaignSetupRequired, newPasswordMinimum, passwordMaximum } from '../src/campaign/auth';
+import { campaignSetupRequired, loginFormat, newPasswordMinimum, normalizeLogin, passwordMaximum, validPassword } from '../src/campaign/auth';
 
 interface Save {
   campaign: CampaignState;
@@ -69,6 +70,9 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
   if (saved.campaign.version !== 1 || saved.minuteMs !== minuteMs) {
     throw new Error('Файл кампании использует другую версию или длительность минуты.');
   }
+  // Reuse the exact committed representation for isolated transaction drafts.
+  // Leave this unset during migration until the in-memory save has been normalized.
+  let committed: string;
   const bootId = randomBytes(12).toString('base64url');
   const snapshots = new Map<string, Map<string, CampaignView>>();
   const pendingActivity = new Map<string, number>();
@@ -92,18 +96,26 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
   }
   assignExistingPlots(saved.campaign);
   ensureParkDepots(saved.campaign);
+  committed = JSON.stringify(saved);
 
   function commit(draft: Save): void {
     draft.campaign.sequence = (saved.campaign.sequence ?? 0) + 1;
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    writeFileSync(file + '.tmp', JSON.stringify(draft), { mode: 0o600 });
+    const encoded = JSON.stringify(draft);
+    writeFileSync(file + '.tmp', encoded, { mode: 0o600 });
     renameSync(file + '.tmp', file);
+    if (saved.campaign.world?.season !== draft.campaign.world?.season) snapshots.clear();
+    else for (const member of draft.campaign.players) {
+      if (snapshots.has(member.id) && saved.campaign.players.find(old => old.id === member.id)?.faction !== member.faction)
+        snapshots.delete(member.id);
+    }
+    committed = encoded;
     saved = draft;
     pendingActivity.clear();
   }
 
   function makeDraft(): Save {
-    const draft = structuredClone(saved);
+    const draft = JSON.parse(committed) as Save;
     for (const player of draft.campaign.players) {
       const activeMinute = pendingActivity.get(player.id);
       if (activeMinute !== undefined) player.lastActiveMinute = Math.max(player.lastActiveMinute ?? 0, activeMinute);
@@ -133,17 +145,24 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
     commit(draft);
   }
 
+  function privateView(player: Player): CampaignView {
+    const view = campaignView(saved.campaign, player, minuteMs);
+    const target = currentMinute(Date.now());
+    if (!view.ended && view.minute < target) view.catchUpTo = target;
+    return view;
+  }
+
   function respondView(req: IncomingMessage, res: ServerResponse, player: Player): void {
     const since = req.headers[campaignSyncHeader];
     const cursor = `${bootId}.${saved.campaign.sequence ?? 0}`;
     if (typeof since !== 'string') {
-      respond(res, 200, campaignView(saved.campaign, player, minuteMs));
+      respond(res, 200, privateView(player));
       return;
     }
     const history = snapshots.get(player.id) ?? new Map<string, CampaignView>();
     snapshots.set(player.id, history);
     const previous = history.get(since);
-    const current = history.get(cursor) ?? campaignView(saved.campaign, player, minuteMs);
+    const current = history.get(cursor) ?? privateView(player);
     history.set(cursor, current);
     if (history.size > 4) history.delete(history.keys().next().value!);
 
@@ -193,9 +212,8 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
 
   function readCredentials(input: Record<string, unknown>): { login: string; password: string } {
     const login = normalizeLogin(input.login);
-    if (!login || !validPassword(input.password)) {
-      throw new HttpError(400, 'Проверьте логин и пароль. Логин должен содержать от 3 до 32 букв, цифр, точек, дефисов или подчёркиваний.');
-    }
+    if (!login) throw new HttpError(400, 'Недопустимый логин. ' + loginFormat);
+    if (!validPassword(input.password)) throw new HttpError(400, 'Неверный логин или пароль.');
     return { login, password: input.password };
   }
 
@@ -269,11 +287,11 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
         const key = issueSession(draft, account.id, loggedAt);
         commit(draft);
         attempts.delete(`login:${address}:${login}`);
-        respond(res, 200, { key, view: player ? campaignView(draft.campaign, player, minuteMs) : null });
+        respond(res, 200, { key, view: player ? privateView(player) : null });
         return;
       }
-      if (!(req.method === 'GET' && (path === '/state' || path === '/identity')
-        || req.method === 'POST' && (path === '/join' || path === '/command' || path === '/credentials' || path === '/logout'))) {
+      if (!(req.method === 'GET' && (path === '/state' || path === '/identity' || path === '/lobby' || path === '/training')
+        || req.method === 'POST' && (path === '/join' || path === '/training' || path === '/command' || path === '/credentials' || path === '/logout'))) {
         throw new HttpError(404, 'Запрос не найден.');
       }
       const auth = req.headers.authorization;
@@ -281,6 +299,37 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
       const token = key && digest(key);
       const id = token && playerForSession(token, now);
       if (!token || !id) throw new HttpError(401, 'Войдите в кампанию.');
+      if (path === '/lobby') {
+        respond(res, 200, campaignLobby(saved.campaign));
+        return;
+      }
+      if (path === '/training') {
+        const account = saved.accounts?.find(entry => entry.id === id);
+        if (!account) throw new HttpError(401, 'Войдите в аккаунт кампании.');
+        const credited = !!account.trainingCompletedAt || saved.campaign.players.some(player => player.id === id);
+        if (req.method === 'GET') {
+          respond(res, 200, { completed: credited });
+          return;
+        }
+        if (!credited) {
+          countAttempt(`training:${requestAddress(req)}`, now, 30);
+          countAttempt(`training-account:${id}`, now, 10);
+        }
+        const input = record(await readBody(req));
+        const checkedAt = Date.now();
+        if (playerForSession(token, checkedAt) !== id) throw new HttpError(401, 'Войдите в кампанию.');
+        // Recheck after awaiting the request body. Another tab may already have saved the result.
+        if (!credited && !saved.accounts?.find(entry => entry.id === id)?.trainingCompletedAt) {
+          if (!verifyTrainingProof(input.training, parseCampaignCommand)) {
+            throw new HttpError(403, 'Сначала завершите обучение кампании.');
+          }
+          const draft = makeDraft();
+          draft.accounts!.find(entry => entry.id === id)!.trainingCompletedAt = checkedAt;
+          commit(draft);
+        }
+        respond(res, 200, { completed: true });
+        return;
+      }
       if (path === '/join') {
         if (!saved.accounts?.some(account => account.id === id)) throw new HttpError(401, 'Войдите в аккаунт кампании.');
         if (saved.campaign.players.some(player => player.id === id)) throw new HttpError(409, 'Вы уже участвуете в кампании.');
@@ -296,15 +345,18 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
         const joinedAt = Date.now();
         if (playerForSession(token, joinedAt) !== id) throw new HttpError(401, 'Войдите в кампанию.');
         if (saved.campaign.players.some(player => player.id === id)) throw new HttpError(409, 'Вы уже участвуете в кампании.');
-        if (!verifyTrainingProof(input.training, parseCampaignCommand)) {
+        // Older clients still submit a proof together with the enrollment form.
+        if (!saved.accounts?.find(entry => entry.id === id)?.trainingCompletedAt
+          && !verifyTrainingProof(input.training, parseCampaignCommand)) {
           throw new HttpError(403, 'Сначала завершите обучение кампании.');
         }
         tick(joinedAt);
         const draft = makeDraft();
+        draft.accounts!.find(entry => entry.id === id)!.trainingCompletedAt ??= joinedAt;
         const player = joinCampaign(draft.campaign, id, name, faction, role);
         player.lastActiveMinute = draft.campaign.minute;
         commit(draft);
-        respond(res, 201, campaignView(draft.campaign, player, minuteMs));
+        respond(res, 201, privateView(player));
         return;
       }
       if (path === '/identity') {
@@ -347,21 +399,44 @@ export function openCampaign(file: string, minuteMs: number, trustLoopbackProxy 
         return;
       }
       requirePlayer(saved.campaign, id);
-      const command = parseCampaignCommand(await readBody(req));
+      const body = record(await readBody(req));
+      const command = parseCampaignCommand(body);
       const commandAt = Date.now();
       if (playerForSession(token, commandAt) !== id) throw new HttpError(401, 'Войдите в кампанию.');
       tick(commandAt);
       const campaign = saved.campaign;
+      // A receipt advances atomically with the mutation, including after a
+      // restart. Concurrent tabs cannot consume the same serial twice.
+      let receipt: Player['commandReceipt'];
+      if (body.intent !== undefined) {
+        const intent = record(body.intent);
+        const owner = requirePlayer(campaign, id);
+        const previous = owner.commandReceipt;
+        if (typeof intent.id !== 'string' || !/^[a-f0-9]{32}$/.test(intent.id)
+          || typeof intent.serial !== 'number' || !Number.isSafeInteger(intent.serial) || intent.player !== id)
+          throw new HttpError(400, 'Не удалось проверить номер команды.');
+        const fingerprint = digest(JSON.stringify(command));
+        if (previous && previous.serial === intent.serial && previous.id === intent.id && previous.digest === fingerprint) {
+          respondView(req,res,owner);
+          return;
+        }
+        if (intent.serial !== (previous?.serial ?? 0) + 1 || intent.season !== (campaign.world?.season ?? 0)
+          || intent.faction !== undefined && intent.faction !== owner.faction)
+          throw new HttpError(409, 'Другая команда уже подтверждена. Сверьте обновлённое состояние.', 'refresh-required');
+        receipt = {serial:intent.serial, id:intent.id, digest:fingerprint};
+      }
       if (!campaign.ended && campaign.minute < currentMinute(commandAt)) {
-        throw new HttpError(503, 'Сервер досчитывает пропущенное время. Повторите команду через несколько секунд.');
+        throw new HttpError(503, 'Сервер досчитывает пропущенное время. Команда не применена.', 'refresh-required');
       }
       rememberActivity(id, commandAt);
       const draft = makeDraft();
       const player = draft.campaign.players.find(member => member.id === id);
       if (!player) throw new HttpError(401, 'Место в кампании не найдено.');
       applyGovernedCampaignCommand(draft.campaign, player, command, commandAt, applyCampaignCommand, CampaignError);
+      const updated = requirePlayer(draft.campaign, id);
+      if (receipt) updated.commandReceipt = receipt;
       commit(draft);
-      respondView(req, res, draft.campaign.players.find(member => member.id === id)!);
+      respondView(req, res, updated);
     } catch (error) {
       if (error instanceof CampaignError || error instanceof GovernanceError || error instanceof HttpError) {
         respond(res, error instanceof HttpError ? error.status : 400, { error: error.message, code: error instanceof HttpError ? error.code : undefined });

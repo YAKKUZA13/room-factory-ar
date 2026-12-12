@@ -134,6 +134,10 @@ export function domainError(
   return details === undefined ? { code, message } : { code, message, details };
 }
 
+export type EditTool = { mode: 'inspect' } | { mode: 'delete' }
+    | { mode: 'place'; buildingType: BuildingType; rotation: Direction }
+    | { mode: 'move'; id: string; buildingType: BuildingType; rotation: Direction };
+
 export interface PlaceCommand {
   type: 'place';
   buildingType: BuildingType;

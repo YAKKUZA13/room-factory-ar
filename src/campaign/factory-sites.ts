@@ -36,19 +36,32 @@ export function ensureParkDepots(state: CampaignState): void {
   }
 }
 
+export const STARTER_LITHIUM = 10;
+
 export function newFactoryWarehouse(player: Player, location: Pick<Warehouse, 'sector' | 'plot'>, full: boolean): Warehouse {
   return { id: factoryId(player.id), label: `Завод «${player.name}»`, faction: player.faction, ...location,
-    capacity: full ? 144 : 36, stock: player.role === 'battery' ? { lithium: 10 } : {} };
+    capacity: full ? 144 : 36, stock: player.role === 'battery' ? { lithium: STARTER_LITHIUM } : {} };
 }
 
 function parkPlot(index: number): number {
   return (index % PARKS_PER_SECTOR) * PLOTS_PER_PARK + Math.floor(index / PARKS_PER_SECTOR);
 }
 
-export function nextFactorySite(state: CampaignState, faction: Faction): Pick<Warehouse, 'sector' | 'plot'> | undefined {
-  const sectors = state.world?.sectors.filter(sector => sector.owner === faction && sector.r === 0
+function factorySectors(state: CampaignState, faction: Faction) {
+  return state.world?.sectors.filter(sector => sector.owner === faction && sector.r === 0
     && (faction === 'foundry' ? sector.q <= -3 : sector.q >= 3))
     .sort((a, b) => Math.abs(b.q) - Math.abs(a.q)) ?? [];
+}
+
+export function availableFactorySites(state: CampaignState, faction: Faction): number {
+  const sectors = new Set(factorySectors(state, faction).map(sector => sector.id));
+  const plots = new Set(state.warehouses.filter(store => sectors.has(store.sector) && store.plot !== undefined)
+    .map(store => `${store.sector}:${store.plot}`));
+  return Math.max(0, sectors.size * PLOTS_PER_SECTOR - plots.size);
+}
+
+export function nextFactorySite(state: CampaignState, faction: Faction): Pick<Warehouse, 'sector' | 'plot'> | undefined {
+  const sectors = factorySectors(state, faction);
   const occupied = new Set(state.warehouses.filter(store => store.plot !== undefined).map(store => `${store.sector}:${store.plot}`));
   // Open one plot in every park before filling its next row of plots.
   for (let index = 0; index < PLOTS_PER_SECTOR; index++) {

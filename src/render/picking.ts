@@ -25,6 +25,7 @@ export function makeRay(
   clientY: number,
   viewport: ViewportRect,
 ): THREE.Raycaster {
+  camera.updateWorldMatrix(true, false);
   raycaster.setFromCamera(toNdc(clientX, clientY, viewport), camera);
   raycaster.near = 0;
   raycaster.far = 200;
@@ -50,6 +51,7 @@ export function localPointOnPlane(
   plane: THREE.Mesh,
   owner: THREE.Object3D,
 ): THREE.Vector3 | null {
+  plane.updateWorldMatrix(true, false);
   const hit = raycastFirst(camera, clientX, clientY, viewport, [plane]);
   if (!hit) return null;
   return owner.worldToLocal(hit.point.clone());

@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import type { MachineSetup } from '../campaign/world-model';
-import { CONVEYOR_MOVE_SECONDS, LEVEL_HEIGHT, PALETTE, MAX_BUILDINGS } from '../core/constants';
+import { LEVEL_HEIGHT, PALETTE, MAX_BUILDINGS } from '../core/constants';
 import { getEnergyStats } from '../core/economy';
 import { buildOccupancy, cellCenterLocal } from '../core/grid';
 import { conveyorShape } from '../core/conveyor-topology';
-import { planTransfers } from '../core/logistics';
+import { lineSignals, type Signal } from '../campaign/line-signals';
+import { machineRate } from '../campaign/plant';
+import { LineOverlay } from './line-overlay';
 import type { FactoryState, GridPoint, BuildingType, Direction } from '../core/types';
 import type { RigidPose } from '../ar/tracking-port';
 import { applyPoseToObject } from '../ar/transforms';
@@ -58,6 +60,9 @@ export class FactoryRenderer implements FactoryRendererContract {
   private readonly ghostColors = new Map<THREE.Material, THREE.Color>();
   private readonly selectionLine: THREE.Line;
   private readonly starterHint: THREE.LineLoop<THREE.BufferGeometry, THREE.LineBasicMaterial>;
+  private readonly lessonCell = new THREE.Mesh(new THREE.RingGeometry(0.52, 0.68, 4, 1, Math.PI / 4).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: 0x008870, depthTest: false, depthWrite: false, transparent: true }));
+  private readonly lessonArrow = new THREE.ArrowHelper();
   private starterLevel: number | undefined;
   private readonly markerDebug = new THREE.Group();
   private readonly markerDebugMaterials: THREE.Material[] = [];
@@ -69,6 +74,12 @@ export class FactoryRenderer implements FactoryRendererContract {
   private scene: THREE.Scene | null = null;
   private latestState: Readonly<FactoryState> | null = null;
   private industrial: Readonly<Record<string, MachineSetup>> | null = null;
+  private readonly overlay = new LineOverlay();
+  private signals = new Map<string,Signal>();
+  private ports: readonly string[] = [];
+  private storeFull = false;
+  private halted = false;
+  private lesson = false;
   private shed = new Set<string>();
   private brownout = false;
   private cellSize = 0.1;
@@ -86,11 +97,16 @@ export class FactoryRenderer implements FactoryRendererContract {
     this.materials = createVisualMaterials();
     this.grid = new FactoryGrid();
     this.content.add(this.grid.group);
+    for (const mesh of [this.deckTile, this.deckSupports]) {
+      mesh.material.transparent = true;
+      mesh.material.opacity = .35;
+      mesh.material.depthWrite = false;
+    }
     this.decks.add(this.deckTile, this.deckSupports);
     this.deckTile.count = this.deckSupports.count = 0;
     this.congestion.count = 0;
     this.decks.visible = false;
-    this.content.add(this.buildingsRoot, this.reservations, this.decks, this.congestion);
+    this.content.add(this.buildingsRoot, this.reservations, this.decks, this.congestion, this.overlay.group);
 
     // Hover cell highlight.
     const hoverGeometry = new THREE.PlaneGeometry(0.94, 0.94);
@@ -133,7 +149,15 @@ export class FactoryRenderer implements FactoryRendererContract {
     ]), new THREE.LineBasicMaterial({ color: 0x228d87, transparent: true, opacity: 0.95 }));
     this.starterHint.name = 'starter-objective';
     this.starterHint.visible = false;
-    this.content.add(this.starterHint);
+    this.content.add(this.starterHint, this.lessonCell, this.lessonArrow);
+    this.lessonCell.visible = this.lessonArrow.visible = false;
+    this.lessonCell.renderOrder = 20;
+    this.lessonArrow.setColor(0x005447);
+    this.lessonArrow.setLength(1.05, 0.48, 0.38);
+    for (const part of [this.lessonArrow.line, this.lessonArrow.cone]) {
+      Object.assign(part.material, { depthTest: false, depthWrite: false, transparent: true });
+      part.renderOrder = 21;
+    }
 
     // DEBUG-only marker axes + wire cube, shown in AR diagnostics mode.
     const axes = new THREE.AxesHelper(0.14);
@@ -210,12 +234,23 @@ export class FactoryRenderer implements FactoryRendererContract {
     this.previewRoot.visible = false;
   }
 
-  attach(scene: THREE.Scene): void {
-    if (this.scene === scene) return;
+  detach(): void {
     if (this.scene) {
       this.scene.remove(this.root);
       this.scene.remove(this.previewRoot);
+      this.scene.remove(this.markerDebug);
+      for (const light of this.ownedLights) {
+        this.scene.remove(light);
+        if (light instanceof THREE.DirectionalLight) this.scene.remove(light.target);
+      }
     }
+    this.ownedLights.length = 0;
+    this.scene = null;
+  }
+
+  attach(scene: THREE.Scene): void {
+    if (this.scene === scene) return;
+    this.detach();
     this.scene = scene;
     scene.add(this.root);
     scene.add(this.previewRoot);
@@ -229,7 +264,12 @@ export class FactoryRenderer implements FactoryRendererContract {
     this.previewContent.scale.setScalar(cellSizeMeters);
   }
 
-  setIndustrialEquipment(machinery: Readonly<Record<string, MachineSetup>> | null, shed?: readonly string[]): void {
+  setIndustrialEquipment(machinery: Readonly<Record<string, MachineSetup>> | null, shed?: readonly string[],
+    ports: readonly string[] = [], storeFull = false, halted = false, lesson = false): void {
+    this.ports = ports;
+    this.storeFull = storeFull;
+    this.halted = halted;
+    this.lesson = lesson;
     this.industrial = machinery;
     this.shed = new Set(shed);
     this.decks.visible = !!machinery && this.overview;
@@ -240,7 +280,10 @@ export class FactoryRenderer implements FactoryRendererContract {
     if (state.cellSizeMeters !== this.cellSize) this.setCellSize(state.cellSizeMeters);
     this.brownout = brownout ?? getEnergyStats(state).brownout;
     if (this.industrial) this.updateDecks(state);
+    this.signals = this.industrial && !this.lesson
+      ? lineSignals(state, this.industrial, this.shed, this.brownout, this.ports, this.storeFull, this.halted) : new Map();
     this.updateCongestion(state);
+    this.updateOverlay();
 
     const seen = new Set<string>();
     const occupancy = buildOccupancy(state.buildings);
@@ -269,6 +312,7 @@ export class FactoryRenderer implements FactoryRendererContract {
       }
       visual.setIndustrialAppearance(building, this.industrial ? this.industrial[building.id]?.equipment ?? 'standard' : null);
       visual.group.position.y = (building.level ?? 0) * LEVEL_HEIGHT;
+      visual.setMuted(this.overview && (building.level ?? 0) > this.activeLevel);
       if (building.type === 'conveyor') {
         visual.setConveyorShape(conveyorShape(building, occupancy));
         visual.setConveyorRouting(building.conveyorRouting);
@@ -289,18 +333,23 @@ export class FactoryRenderer implements FactoryRendererContract {
     }
   }
 
+  get lineStatus(): ReadonlyMap<string,Signal> { return this.signals; }
+
+  private updateOverlay(): void {
+    this.overlay.group.visible = !!this.industrial && !this.lesson;
+    if (this.overlay.group.visible && this.latestState)
+      this.overlay.update(this.latestState.buildings,this.signals,this.selectedId,this.activeLevel,this.overview);
+  }
+
   private updateCongestion(state: Readonly<FactoryState>): void {
     const markers = this.congestion;
     markers.count = 0;
-    if (!this.industrial || this.brownout || state.isPaused) return;
-    const ready = state.buildings.filter(building => building.enabled && building.type === 'conveyor' && !this.shed.has(building.id)
-      && building.progress >= CONVEYOR_MOVE_SECONDS && building.buffer.length > 0
-      && (this.overview || (building.level ?? 0) === this.activeLevel));
-    if (!ready.length) return;
-    const moving = new Set(planTransfers(state, false, this.shed).map(transfer => transfer.sourceId));
+    if (!this.industrial) return;
     const matrix = new THREE.Matrix4();
-    for (const building of ready) {
-      if (moving.has(building.id)) continue;
+    for (const building of state.buildings) {
+      if (building.type !== 'conveyor' || !this.overview && (building.level ?? 0) !== this.activeLevel) continue;
+      const fault = this.signals.get(building.id);
+      if (fault !== 'jam' && fault !== 'wrong') continue;
       const { x, z } = cellCenterLocal(building.x, building.z);
       matrix.makeTranslation(x, (building.level ?? 0) * LEVEL_HEIGHT + 0.235, z);
       markers.setMatrixAt(markers.count++, matrix);
@@ -367,6 +416,26 @@ export class FactoryRenderer implements FactoryRendererContract {
     if (this.latestState) this.updateFactory(this.latestState, this.brownout);
   }
 
+  enableLessonArrows(): void {
+    this.ghostArrow.setLength(1.05, 0.48, 0.38);
+    for (const part of [this.ghostArrow.line, this.ghostArrow.cone]) {
+      Object.assign(part.material, { depthTest: false, depthWrite: false, transparent: true });
+      part.renderOrder = 20;
+    }
+  }
+
+  setLessonCell(cell?: GridPoint, direction?: Direction): void {
+    this.lessonCell.visible = !!cell;
+    this.lessonArrow.visible = !!cell && direction !== undefined;
+    if (!cell) return;
+    const { x, z } = cellCenterLocal(cell.x, cell.z);
+    this.lessonCell.position.set(x, 0.04, z);
+    if (direction !== undefined) {
+      this.lessonArrow.position.copy(this.lessonCell.position);
+      this.lessonArrow.setDirection(new THREE.Vector3(Math.sin(direction * Math.PI / 2), 0, Math.cos(direction * Math.PI / 2)));
+    }
+  }
+
   setStarterHint(cell: (GridPoint & { level: number }) | undefined): void {
     this.starterLevel = cell?.level;
     if (cell) {
@@ -382,7 +451,11 @@ export class FactoryRenderer implements FactoryRendererContract {
     this.congestion.material.opacity = this.reducedMotion ? 0.72 : 0.65 + 0.07 * Math.sin(elapsedSeconds * 3);
     for (const building of state.buildings) {
       const visual = this.visuals.get(building.id);
-      visual?.update(building, elapsedSeconds, this.brownout || this.shed.has(building.id), this.reducedMotion, state.isPaused, this.industrial?.[building.id]?.wear);
+      const setup = this.industrial?.[building.id];
+      const speed = setup && building.type !== 'generator'
+        ? machineRate(setup.equipment,setup.speed,setup.heat) : 1;
+      visual?.update(building, elapsedSeconds, this.brownout || this.shed.has(building.id), this.reducedMotion,
+        state.isPaused || this.halted, setup?.wear, speed);
     }
   }
 
@@ -470,7 +543,7 @@ export class FactoryRenderer implements FactoryRendererContract {
     viewport: DOMRect,
   ): { x: number; y: number } | null {
     const local = cellCenterLocal(x, z);
-    const point = new THREE.Vector3(local.x, this.activeLevel * LEVEL_HEIGHT + 0.02, local.z);
+    const point = new THREE.Vector3(local.x, this.grid.group.position.y + this.grid.raycastPlane.position.y, local.z);
     this.content.localToWorld(point);
     const projected = projectToScreen(point, camera, viewport);
     return projected.inFront ? { x: projected.x, y: projected.y } : null;
@@ -554,7 +627,9 @@ export class FactoryRenderer implements FactoryRendererContract {
   }
 
   setSelectedBuilding(id: string | null): void {
+    const changed = this.selectedId !== id;
     this.selectedId = id;
+    if (changed) this.updateOverlay();
     if (!id) {
       this.selectionLine.visible = false;
       return;
@@ -589,6 +664,7 @@ export class FactoryRenderer implements FactoryRendererContract {
     for (const visual of this.visuals.values()) visual.dispose();
     this.visuals.clear();
     this.buildingsRoot.clear();
+    this.overlay.dispose();
     this.grid.dispose();
     disposeVisualMaterials(this.materials);
     this.reservations.clear();
@@ -612,6 +688,9 @@ export class FactoryRenderer implements FactoryRendererContract {
     for (const material of this.markerDebugMaterials) material.dispose();
     this.selectionLine.geometry.dispose();
     (this.selectionLine.material as THREE.Material).dispose();
+    this.lessonCell.geometry.dispose();
+    this.lessonCell.material.dispose();
+    this.lessonArrow.dispose();
     this.starterHint.geometry.dispose();
     this.starterHint.material.dispose();
     this.previewRoot.traverse((object) => {
@@ -625,17 +704,7 @@ export class FactoryRenderer implements FactoryRendererContract {
         }
       }
     });
-    if (this.scene) {
-      this.scene.remove(this.root);
-      this.scene.remove(this.previewRoot);
-      this.scene.remove(this.markerDebug);
-      for (const light of this.ownedLights) {
-        this.scene.remove(light);
-        if (light instanceof THREE.DirectionalLight) this.scene.remove(light.target);
-      }
-    }
-    this.ownedLights.length = 0;
-    this.scene = null;
+    this.detach();
     this.root.clear();
     this.previewRoot.clear();
     this.previewContent.clear();

@@ -36,6 +36,15 @@ function targetAccepts(source: Building, target: Building, item: ItemType, occup
   return false;
 }
 
+/** Valid only while stepping the same draft with a fixed building layout. */
+export function transferLayout(state: FactoryState) {
+  return {
+    sorted: sortedBuildings(state.buildings),
+    occupancy: buildOccupancy(state.buildings),
+    byId: new Map(state.buildings.map(building => [building.id, building])),
+  };
+}
+
 /**
  * Two-phase logistics: read the current state, produce intents, resolve conflicts
  * deterministically by source ID, then commit. No item moves more than one edge
@@ -45,13 +54,14 @@ export function planTransfers(
   state: FactoryState,
   brownout: boolean,
   unpowered?: ReadonlySet<string>,
+  layout?: ReturnType<typeof transferLayout>,
 ): TransferIntent[] {
   if (brownout) return [];
-  const occupancy = buildOccupancy(state.buildings);
+  const occupancy = layout?.occupancy ?? buildOccupancy(state.buildings);
   const intents: TransferIntent[] = [];
   const claimed = new Set<string>();
 
-  for (const source of sortedBuildings(state.buildings)) {
+  for (const source of layout?.sorted ?? sortedBuildings(state.buildings)) {
     const item = (source.type === 'processor' ? source.output : source.buffer)?.[0];
     if (!source.enabled || !item || unpowered?.has(source.id)) continue;
 
@@ -104,9 +114,10 @@ export function planTransfers(
 export function commitTransfers(
   state: FactoryState,
   intents: readonly TransferIntent[],
+  layout?: ReturnType<typeof transferLayout>,
 ): SimulationEvent[] {
   if (intents.length === 0) return [];
-  const byId = new Map(state.buildings.map((building) => [building.id, building]));
+  const byId = layout?.byId ?? new Map(state.buildings.map((building) => [building.id, building]));
   const events: SimulationEvent[] = [];
 
   for (const intent of intents) {

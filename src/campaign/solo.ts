@@ -2,8 +2,9 @@ import type { CampaignAccess } from './access';
 import { ensureContinentDeposits } from './content';
 import { advanceCampaign, applyCampaignCommand, campaignView, createCampaign, joinCampaign } from './engine';
 import { makePlayer } from './factory';
-import { newFactoryWarehouse } from './factory-sites';
-import { ROLES, type CampaignCommand, type CampaignState, type CampaignView, type Player, type Role } from './model';
+import { isFactorySite, newFactoryWarehouse } from './factory-sites';
+import { factoryId, ROLES, type CampaignCommand, type CampaignState, type CampaignView, type Player, type Role } from './model';
+import { quoteSoloOrder } from './solo-quote';
 import { factoryStore } from './solo-factories';
 import { rivalDecisionMinutes, runSoloRivalTurn, soloRivalMembers } from './solo-rival';
 import { runSoloSuppliers, soloSuppliers } from './solo-suppliers';
@@ -40,12 +41,16 @@ function chooseSpecialization(state: CampaignState, player: Player, role: Role):
   return true;
 }
 
+function populateSoloLobby(state: CampaignState): void {
+  for (const member of soloRivalMembers) joinCampaign(state, member.id, member.name, 'relay', member.role, 'complete');
+  addSuppliers(state);
+}
+
 export function newSoloCampaign(): CampaignState {
   const state = createCampaign();
   const player = joinCampaign(state, playerId, 'Управляющий', 'foundry', 'airframe', 'incomplete');
   player.lastActiveMinute = 0;
-  for (const member of soloRivalMembers) joinCampaign(state, member.id, member.name, 'relay', member.role, 'complete');
-  addSuppliers(state);
+  populateSoloLobby(state);
   return state;
 }
 
@@ -90,6 +95,7 @@ function loadSolo(storage: SoloStorage): { state: CampaignState; fresh: boolean 
 }
 
 export function createSoloAccess(storage: SoloStorage, clock = Date.now, minuteMs = minuteLength): CampaignAccess {
+  let latest: CampaignState | undefined;
   function transact(previous: CampaignView | undefined, command?: SoloAction): CampaignView {
     const { state, fresh } = loadSolo(storage);
     const now = clock();
@@ -117,17 +123,33 @@ export function createSoloAccess(storage: SoloStorage, clock = Date.now, minuteM
       if (command) {
         if (command.type === 'solo-specialization') {
           changed = chooseSpecialization(state, player, command.role) || changed;
-        } else if (command.type === 'vote' || command.type === 'world' && command.command.action === 'switch-faction') {
+        } else if (command.type === 'vote' || command.type === 'launch' || command.type === 'world'
+          && ['switch-faction', 'offer-swap', 'accept-swap', 'cancel-swap'].includes(command.command.action)) {
           throw new Error('Это действие доступно в сетевой кампании.');
         } else {
+          if (command.type === 'contract') {
+            const quote = quoteSoloOrder(state, player, command);
+            if (!quote.quantity || quote.quantity !== command.quantity)
+              throw new Error(`К сроку доступно ${quote.quantity} из ${command.quantity}. ${quote.reason}. Деньги не списаны.`);
+          }
           applyCampaignCommand(state, player, command, now);
+          if (command.type === 'world' && command.command.action === 'next') {
+            // Archive the actual old roster first. Only the new lobby uses today's AI lineup.
+            state.players = [player];
+            state.warehouses = state.warehouses.filter(store => !isFactorySite(store) || store.id === factoryId(player.id));
+            populateSoloLobby(state);
+          }
           changed = true;
         }
       }
       if (changed) save();
     }
+    latest = state;
     if (previous?.sequence === state.sequence && previous) return previous;
-    return campaignView(state, humanPlayer(state), minuteMs);
+    const view = campaignView(state, humanPlayer(state), minuteMs);
+    const target = elapsedMinute(state, now, minuteMs);
+    if (!state.ended && state.minute < target) view.catchUpTo = target;
+    return view;
   }
 
   function run(previous: CampaignView | undefined, command?: SoloAction): Promise<CampaignView> {
@@ -138,6 +160,7 @@ export function createSoloAccess(storage: SoloStorage, clock = Date.now, minuteM
 
   return {
     mode: 'solo',
+    quoteOrder: command => latest && quoteSoloOrder(latest, humanPlayer(latest), command),
     read: previous => run(previous),
     send: command => run(undefined, command),
     specialization: {

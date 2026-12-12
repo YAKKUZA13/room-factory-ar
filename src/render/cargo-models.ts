@@ -182,12 +182,23 @@ export class CargoModels {
         for (const angle of [-Math.PI / 4, Math.PI / 4]) {
           box(0.45, 0.032, 0.039, 0, 0.037).rotation.y = angle;
         }
-        if (item === 'drone') box(0.17, 0.1, 0.18, 0, 0.067, 0, this.dark);
-        else box(0.155, 0.031, 0.16);
+        if (item === 'drone') {
+          // Crated airframe, still on the production line. The four ducts and
+          // amber top panel match the Cargo transport's fleet illustration.
+          box(.17,.067,.18,0,.048,0,this.dark);
+          box(.168,.024,.17,0,.092,0,this.metal);
+          box(.11,.018,.12,0,.112,0,this.contacts);
+          for (const [x,z] of fourCorners) {
+            cylinder(.068,.035,x,.066,z,this.contacts);
+            cylinder(.055,.014,x,.083,z,this.dark);
+            box(.1,.011,.018,x,.095,z,this.metal).rotation.y = x*z>0 ? .7 : -.7;
+          }
+          break;
+        } else box(0.155, 0.031, 0.16);
         for (const [x, z] of fourCorners) {
           cylinder(0.047, item === 'frame' ? 0.027 : 0.055, x, 0.054, z, this.dark);
           if (item !== 'frame') {
-            box(0.13, 0.014, 0.033, x, 0.088, z, item === 'drone' ? this.metal : main).rotation.y = (x * z > 0 ? 1 : -1) * 0.4;
+            box(0.13, 0.014, 0.033, x, 0.088, z, main).rotation.y = (x * z > 0 ? 1 : -1) * 0.4;
           }
         }
         break;

@@ -3,13 +3,14 @@ import './styles/hud.css';
 import './styles/dialogs.css';
 import { AppController } from './app/app-controller';
 import { Screens, mountScreensTemplate } from './ui/screens';
-import { campaignUsesRemoteApi, multiplayerCampaign } from './campaign/client';
+import { campaignKey, multiplayerCampaign } from './campaign/client';
+import { APP_BASE } from './config';
 import type { CampaignAccess } from './campaign/access';
 import type { CampaignView } from './campaign/model';
 
 async function boot(): Promise<void> {
   const params = new URLSearchParams(location.search);
-  const defaultToCampaign = campaignUsesRemoteApi && !params.has('mode') && !params.has('mockAR');
+  const defaultToCampaign = !params.has('mode') && !params.has('mockAR') && !params.has('debug');
   const mode = params.get('campaign') ?? (defaultToCampaign ? 'map' : null);
   let campaign: CampaignView | undefined;
   let campaignAccess: CampaignAccess | undefined;
@@ -17,7 +18,7 @@ async function boot(): Promise<void> {
     campaignAccess = mode.startsWith('solo') ? (await import('./campaign/solo')).openSoloCampaign()
       : mode.startsWith('training') ? (await import('./campaign/training')).openTrainingCampaign() : multiplayerCampaign;
     let errorMessage: string | undefined;
-    if (mode.endsWith('factory')) {
+    if (mode.endsWith('factory') && (mode !== 'factory' || campaignKey())) {
       try {
         campaign = await campaignAccess.read();
       } catch (error) {
@@ -44,6 +45,8 @@ async function boot(): Promise<void> {
   const screens = new Screens(uiRoot);
   const app = new AppController({ sceneCanvas, canvasHost, screens, campaign, campaignAccess });
   window.addEventListener('pagehide', () => app.dispose(), { once: true });
+  // A bfcache entry contains disposed GL resources and a stopped campaign reader.
+  window.addEventListener('pageshow', event => { if (event.persisted) window.location.reload(); });
 }
 
 function showBootError(error: unknown): void {
@@ -61,6 +64,11 @@ function showBootError(error: unknown): void {
 }
 
 function start(): void {
+  if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+    void navigator.serviceWorker.register(APP_BASE + 'offline.js').catch(() => {
+      // Private browsing or a restricted origin may disallow offline storage.
+    });
+  }
   void boot().catch(showBootError);
 }
 

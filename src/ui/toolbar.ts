@@ -1,10 +1,10 @@
 import { BUILDING_SPECS, BUILDING_TYPES, MAX_LEVELS } from '../core/constants';
 import { RECIPES } from '../core/recipes';
-import { CAMPAIGN_RECIPE_OPTIONS, CAMPAIGN_RESOURCE_OPTIONS, formatRecipeInputs, RECIPE_OPTIONS, RESOURCE_OPTIONS } from './recipe-options';
-import type { BuildingType, Direction, FactoryState, RawResource, RecipeId } from '../core/types';
+import { LESSON_RECIPE, LESSON_RESOURCE, CAMPAIGN_RECIPE_OPTIONS, CAMPAIGN_RESOURCE_OPTIONS, formatRecipeInputs, RECIPE_OPTIONS, RESOURCE_OPTIONS } from './recipe-options';
+import type { BuildingType, Direction, EditTool, FactoryState, RawResource, RecipeId } from '../core/types';
 import { moduleIcon } from './icons';
 
-export type EditTool = { mode: 'inspect' } | { mode: 'place'; buildingType: BuildingType; rotation: Direction } | { mode: 'move'; id: string; buildingType: BuildingType; rotation: Direction } | { mode: 'delete' };
+export type { EditTool } from '../core/types';
 export interface ToolbarCallbacks {
   onSelect(type: BuildingType): void;
   onDeleteMode(): void;
@@ -16,6 +16,7 @@ export interface ToolbarCallbacks {
 }
 export class Toolbar {
   private enabled = true;
+  private training = false;
   private level = 0;
   private readonly buttons = new Map<BuildingType, HTMLButtonElement>();
   private readonly options: HTMLElement;
@@ -77,9 +78,20 @@ export class Toolbar {
     this.floors.querySelector<HTMLButtonElement>('[data-testid="floor-down"]')!.onclick = () => { if (this.enabled) callbacks.onLevel(Math.max(0, this.level - 1)); };
     this.floors.querySelector<HTMLButtonElement>('[data-testid="floor-overview"]')!.onclick = () => { if (this.enabled) callbacks.onOverview(); };
   }
-  setCampaignOptions(): void {
-    this.resource.innerHTML = CAMPAIGN_RESOURCE_OPTIONS;
-    this.recipe.innerHTML = CAMPAIGN_RECIPE_OPTIONS;
+  setCampaignOptions(training = false): void {
+    this.resource.innerHTML = training ? LESSON_RESOURCE : CAMPAIGN_RESOURCE_OPTIONS;
+    this.recipe.innerHTML = training ? LESSON_RECIPE : CAMPAIGN_RECIPE_OPTIONS;
+    this.training = training;
+    if (training) {
+      this.buttons.get('lift')!.hidden = true;
+      this.floors.hidden = true;
+      this.root.querySelector('.module-heading span:last-child')!.textContent = 'Учебная линия · этаж 01';
+      this.root.querySelector('[data-testid="tool-cancel"]')!.textContent = 'Готово';
+    }
+    this.recipe.dispatchEvent(new Event('change'));
+  }
+  setPlacementRecipe(recipe: RecipeId): void {
+    this.recipe.value = recipe;
     this.recipe.dispatchEvent(new Event('change'));
   }
   getConfiguration(type: BuildingType): {resource?: RawResource; recipe?: RecipeId; liftDirection?: 'up' | 'down'} {
@@ -97,6 +109,7 @@ export class Toolbar {
     this.floors.querySelector<HTMLButtonElement>('[data-testid="floor-down"]')!.disabled = !this.enabled || level === 0;
   }
   setPending(pending: boolean, moving = false, allowed = true): void {
+    if (this.training) this.root.querySelector('[data-testid="tool-cancel"]')!.textContent = pending ? 'Отмена' : 'Готово';
     this.confirm.hidden = !pending;
     this.confirm.textContent = moving ? 'Переместить' : 'Установить';
     this.confirm.disabled = !this.enabled || !allowed;

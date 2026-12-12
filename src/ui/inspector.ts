@@ -1,22 +1,29 @@
-import { BUILDING_SPECS, CONVEYOR_MOVE_SECONDS, DIRECTION_LABELS } from '../core/constants';
-import type { Building, FactoryCommand, ItemType, RawResource, RecipeId } from '../core/types';
+import { equipmentThumbnail } from '../render/equipment-thumbnail';
+import { signals, type Signal } from '../campaign/line-signals';
+import { BUILDING_SPECS, DIRECTION_LABELS } from '../core/constants';
+import type { Building, FactoryState, FactoryCommand, ItemType, RawResource, RecipeId } from '../core/types';
 import { conveyorCapacity, hasIngredients, ITEM_LABELS, readConveyorRouting, recipeInputs, recipeOf } from '../core/recipes';
-import { CAMPAIGN_RECIPE_OPTIONS, CAMPAIGN_RESOURCE_OPTIONS, RECIPE_OPTIONS, RESOURCE_OPTIONS } from './recipe-options';
+import { LESSON_RECIPE, LESSON_RESOURCE, CAMPAIGN_RECIPE_OPTIONS, CAMPAIGN_RESOURCE_OPTIONS, RECIPE_OPTIONS, RESOURCE_OPTIONS } from './recipe-options';
 import { uiStrings } from './strings';
-import { EQUIPMENT, type EquipmentId, type ResearchId } from '../campaign/content';
-import { equipmentFits, ratedPower } from '../campaign/plant';
+import { EQUIPMENT, TRANSPORT, getResearch, type EquipmentId, type ResearchId } from '../campaign/content';
+import { equipmentFits, equipmentProfile, footprintFits, ratedPower } from '../campaign/plant';
 import { cargoSize, isGood, warehouseLoad, type CampaignCommand, type Role, type Warehouse } from '../campaign/model';
 import { equipmentPurchasePrice } from '../campaign/factory';
 import type { FactoryPolicy } from '../campaign/world-model';
 import { industrialAppearance } from '../render/industrial-equipment';
+import { lineBrief, type Flow } from '../campaign/factory-flow';
 
 interface IndustrialInspection {
+  signal?: Signal;
+  state: Readonly<FactoryState>;
+  supply?: Flow | null;
+  supplyLink: string;
+  fleetLink?: string;
   role: Role;
   policy?: FactoryPolicy;
   research: readonly ResearchId[];
   ports: readonly string[];
   warehouse?: Warehouse;
-  paused: boolean;
   locked: boolean;
 }
 
@@ -41,6 +48,7 @@ export class Inspector {
   private readonly toggleButton: HTMLButtonElement;
   private readonly deleteButton: HTMLButtonElement;
   private readonly closeButton: HTMLButtonElement;
+  private training = false;
   private recipeOptions = RECIPE_OPTIONS;
   private resourceOptions = RESOURCE_OPTIONS;
   private currentId: string | null = null;
@@ -55,9 +63,9 @@ export class Inspector {
   private readonly routingControls: HTMLFieldSetElement;
   private routingKey = '';
   private workshopKey = '';
-  private equipmentValue = 'standard';
-  private spares: NonNullable<FactoryPolicy['salvage']>['equipment'] = {};
-  private specialization?: Role;
+  private equipmentValue: EquipmentId = 'standard';
+  private node?: Building;
+  private inspection?: IndustrialInspection;
   private speedValue = 1;
 
   constructor(root: HTMLElement, callbacks: InspectorCallbacks) {
@@ -77,6 +85,7 @@ export class Inspector {
     this.typeEl = document.createElement('h3');
     titleWrap.append(eyebrow, this.typeEl);
     this.closeButton = document.createElement('button');
+    this.closeButton.dataset.testid = 'inspector-close';
     this.closeButton.type = 'button';
     this.closeButton.className = 'icon-btn';
     this.closeButton.setAttribute('aria-label', uiStrings.close);
@@ -187,8 +196,10 @@ export class Inspector {
       <p class="workshop-reason" role="status"></p>
       <div class="workshop-ports">
         <button type="button" class="btn btn--small" data-inspector-port="import">Импорт</button>
-        <button type="button" class="btn btn--small" data-inspector-port="export">Отгрузка</button>
+        <button type="button" class="btn btn--small" data-testid="inspector-port" data-inspector-port="export">Отгрузка</button>
       </div>
+      <a class="workshop-supply" hidden></a>
+      <a class="workshop-supply workshop-fleet" hidden></a>
       <label class="workshop-priority" hidden><input type="checkbox" data-power-priority> Отключать при дефиците мощности</label>
       <div class="workshop-cargo" hidden>
         <label>Груз в модуле<select data-workshop-cargo></select></label>
@@ -200,16 +211,25 @@ export class Inspector {
       </details>
       <details class="workshop-settings">
         <summary>Установить оборудование</summary>
+        <div class="gear-models" role="group" aria-label="Совместимые модели"></div>
         <label>Модификация<select data-testid="inspector-equipment"></select></label>
         <label data-speed>Режим работы<input type="range" min="0.5" max="2" step="0.1" value="1" aria-label="Скорость станка"></label>
-        <p data-workshop-spec></p>
+        <div data-workshop-spec aria-live="polite"></div>
         <button type="button" class="btn btn--primary btn--small" data-equipment-apply>Применить</button>
+        <button type="button" class="btn btn--small" data-equipment-cancel>Отмена</button>
         <button type="button" class="btn btn--small" data-equipment-repair>Ремонт</button>
+        <p>Ремонт · 1 смазка и 1 шестерня. Снимает до 65% износа.</p>
       </details>`;
     this.equipmentSelect = this.workshop.querySelector('[data-testid="inspector-equipment"]')!;
     this.speedInput = this.workshop.querySelector('[data-speed] input')!;
     this.cargoPicker = this.workshop.querySelector('[data-workshop-cargo]')!;
     this.workshopInfo = this.workshop.querySelector('[data-workshop-spec]')!;
+    this.workshop.querySelector('details.workshop-settings')!.addEventListener('toggle', () => this.renderModels());
+    this.workshop.querySelector<HTMLButtonElement>('[data-equipment-cancel]')!.onclick = () => {
+      this.equipmentSelect.value = this.equipmentValue;
+      this.speedInput.value = String(this.speedValue);
+      this.updateEquipmentQuote();
+    };
     this.equipmentSelect.onchange = () => this.updateEquipmentQuote();
     this.speedInput.oninput = () => this.updateEquipmentQuote();
     this.workshop.querySelector<HTMLButtonElement>('[data-equipment-apply]')!.onclick = () => {
@@ -248,19 +268,31 @@ export class Inspector {
     this.hide();
   }
 
-  setCampaignOptions(): void {
-    this.recipeOptions = CAMPAIGN_RECIPE_OPTIONS;
-    this.resourceOptions = CAMPAIGN_RESOURCE_OPTIONS;
+  setCampaignOptions(training = false): void {
+    this.training = training;
+    if (training) {
+      const ports = this.workshop.querySelector('.workshop-ports')!;
+      ports.querySelector('[data-inspector-port="import"]')!.remove();
+      this.workshop.replaceChildren(ports);
+    }
+    this.recipeOptions = training ? LESSON_RECIPE : CAMPAIGN_RECIPE_OPTIONS;
+    this.resourceOptions = training ? LESSON_RESOURCE : CAMPAIGN_RESOURCE_OPTIONS;
   }
 
   inspectIndustrial(building: Building, inspection: IndustrialInspection): void {
+    if (this.training) {
+      this.workshop.hidden = building.type !== 'processor';
+      const port = this.workshop.querySelector<HTMLButtonElement>('[data-inspector-port="export"]')!;
+      port.setAttribute('aria-pressed', String(inspection.ports.includes(building.id)));
+      return;
+    }
     this.workshop.hidden = false;
     this.routingControls.disabled = inspection.locked;
-    this.specialization = inspection.role;
+    this.node = building;
+    this.inspection = inspection;
     const setup = inspection.policy?.machinery[building.id];
     const equipment = setup?.equipment ?? 'standard';
     const speed = setup?.speed ?? 1;
-    this.spares = inspection.policy?.salvage?.equipment ?? {};
     const parts = [building.id, building.recipe, equipment, speed, inspection.research.join('/')].join(':');
     if (this.workshopKey !== parts) {
       this.workshopKey = parts;
@@ -278,6 +310,7 @@ export class Inspector {
       const adjust = building.type === 'processor' || building.type === 'extractor';
       this.workshop.querySelector<HTMLElement>('[data-speed]')!.hidden = !adjust;
       if (!adjust) this.speedInput.value = '1';
+      this.renderModels();
     }
     this.updateEquipmentQuote();
     const header = this.workshop.querySelector<HTMLElement>('[data-equipment-silhouette]')!;
@@ -293,6 +326,22 @@ export class Inspector {
     const diagnostics = this.workshop.querySelector<HTMLElement>('.workshop-reason')!;
     const shop = inspection.warehouse;
     const exported = inspection.ports.includes(building.id);
+    const supply = this.workshop.querySelector<HTMLAnchorElement>('.workshop-supply')!;
+    const fleet = this.workshop.querySelector<HTMLAnchorElement>('.workshop-fleet')!;
+    fleet.hidden = !inspection.fleetLink || !shop?.stock.drone || building.type !== 'processor' || recipeOf(building).output !== 'drone';
+    if (!fleet.hidden) {
+      fleet.textContent = `На складе · дроны × ${shop!.stock.drone}. Ввести в строй как ${TRANSPORT.cargo[0]} →`;
+      fleet.href = inspection.fleetLink!;
+    }
+    const flow = inspection.supply;
+    const line = flow?.lines.find(input => input.machine.id === building.id || input.limit.downstream === building.id);
+    supply.hidden = !flow || !line && !exported;
+    if (flow && !supply.hidden) {
+      const detail = line ? lineBrief(line) : flow.fill === 0 ? 'Склад заполнен'
+        : flow.fill === undefined ? flow.reason : `До заполнения склада ≈ ${flow.fill} мин`;
+      supply.textContent = detail + ' · Снабжение →';
+      supply.href = inspection.supplyLink;
+    }
     const importing = inspection.policy?.imports.includes(building.id) ?? false;
     const priority = this.workshop.querySelector<HTMLInputElement>('[data-power-priority]')!;
     priority.parentElement!.hidden = ratedPower(building, equipment, speed) === 0;
@@ -301,16 +350,19 @@ export class Inspector {
     const repair = this.workshop.querySelector<HTMLButtonElement>('[data-equipment-repair]')!;
     repair.disabled = inspection.locked || !(setup && setup.wear > 0 && (shop?.stock.lubricant ?? 0) > 0 && (shop?.stock.gears ?? 0) > 0);
     repair.title = 'Нужны смазка и шестерни на заводском складе';
-    this.workshop.querySelector<HTMLButtonElement>('[data-equipment-apply]')!.disabled = inspection.locked;
     const needs = building.type === 'processor' ? recipeInputs(recipeOf(building)).filter(([item, quantity]) =>
       building.buffer.filter(buffer => buffer === item).length < quantity).map(([item]) => ITEM_LABELS[item]) : [];
-    diagnostics.textContent = !building.enabled ? 'Модуль выключен' : inspection.paused ? 'Завод на паузе'
-      : inspection.policy?.status?.shed?.includes(building.id) ? 'Автоматически отключён при дефиците мощности'
-        : inspection.policy?.status?.brownout ? 'Недостаточно энергии'
-        : (setup?.wear ?? 0) >= 100 ? 'Станок требует ремонта'
-          : !!building.output?.length && exported && shop && warehouseLoad(shop) >= shop.capacity ? 'Заводской склад заполнен'
-            : building.output?.length || (building.type === 'conveyor' && building.buffer.length > 0 && building.progress >= CONVEYOR_MOVE_SECONDS)
-              ? 'Выход занят' : needs.length ? `Ожидает: ${needs.join(', ')}` : '';
+    const issue = inspection.signal;
+    diagnostics.textContent = !issue ? '' : issue === 'empty' ? `Ожидает · ${needs.join(', ')}`
+      : issue === 'wrong' ? 'Неверный ингредиент. Извлеките груз и проверьте рецепт следующей станции.'
+      : issue === 'power' && inspection.policy?.status?.shed?.includes(building.id) ? 'Автоматически отключён при дефиците мощности'
+      : issue === 'full' ? 'Заводской склад заполнен'
+      : signals[issue][1];
+    if (issue) {
+      this.statusEl.textContent = signals[issue][1];
+      this.statusEl.className = 'status-pill status-pill--warn';
+    }
+    if (building.type !== 'generator') this.directionEl.textContent += ' · ○ вход · ▲ выход';
     diagnostics.hidden = diagnostics.textContent === '';
     for (const button of this.workshop.querySelectorAll<HTMLButtonElement>('[data-inspector-port]')) {
       const imports = button.dataset.inspectorPort === 'import';
@@ -341,7 +393,7 @@ export class Inspector {
 
     const recovery = this.workshop.querySelector<HTMLDetailsElement>('.workshop-recovery')!;
     const cargo = inspection.policy?.salvage?.cargo ?? {};
-    const equipment = Object.entries(this.spares).filter(([, units]) => units.length > 0);
+    const equipment = Object.entries(inspection.policy?.salvage?.equipment ?? {}).filter(([, units]) => units.length > 0);
     const pending = cargoSize(cargo);
     recovery.hidden = pending === 0 && equipment.length === 0;
     recovery.querySelector('p')!.textContent = [
@@ -353,19 +405,93 @@ export class Inspector {
     claim.disabled = inspection.locked || !inspection.warehouse || warehouseLoad(inspection.warehouse) >= inspection.warehouse.capacity;
   }
 
+  private renderModels(): void {
+    const row = this.workshop.querySelector<HTMLElement>('.gear-models')!;
+    if (!this.node || !this.workshop.querySelector('details.workshop-settings')?.hasAttribute('open')) return;
+    if (row.dataset.key === this.workshopKey) return;
+    row.dataset.key = this.workshopKey;
+    row.replaceChildren(...[...this.equipmentSelect.options].map(option => {
+      const id = option.value as EquipmentId;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.gear = id;
+      button.title = option.text;
+      button.setAttribute('aria-label',option.text);
+      button.append(equipmentThumbnail(this.node!,id), id === 'standard' ? 'Стандарт' : EQUIPMENT[id].name);
+      button.setAttribute('aria-pressed',String(id === this.equipmentSelect.value));
+      if (option.disabled) button.append(' · закрыто');
+      button.onclick = () => {
+        this.equipmentSelect.value = id;
+        this.updateEquipmentQuote();
+      };
+      return button;
+    }));
+    this.revealModel();
+  }
+
+  private revealModel(): void {
+    const row = this.workshop.querySelector<HTMLElement>('.gear-models')!;
+    const selected = row.querySelector<HTMLElement>('[aria-pressed=true]');
+    if (!selected || !row.clientWidth) return;
+    const rect = selected.getBoundingClientRect();
+    const frame = row.getBoundingClientRect();
+    if (rect.left < frame.left - 1 || rect.right > frame.right + 1)
+      row.scrollLeft += rect.left - frame.left - (frame.width-rect.width)/2;
+  }
+
   private updateEquipmentQuote(): void {
-    const gear = EQUIPMENT[this.equipmentSelect.value as EquipmentId];
-    if (!gear) return;
-    const speed = Number(this.speedInput.value) || this.speedValue;
-    const fromTray = this.equipmentSelect.value !== this.equipmentValue && !!this.spares[this.equipmentSelect.value as EquipmentId]?.length;
-    const cost = this.equipmentSelect.value === this.equipmentValue || fromTray ? 0
-      : equipmentPurchasePrice(this.specialization, this.equipmentSelect.value as EquipmentId);
-    const consumption = this.currentType && ratedPower({ type: this.currentType }, this.equipmentSelect.value as EquipmentId, speed);
-    this.workshopInfo.textContent = [
-      `${gear.footprint} кл.`, fromTray ? 'из лотка' : `${cost} кр.`,
-      gear.speed > 0 ? `скорость ×${Number((gear.speed * speed).toFixed(2))}` : '',
-      consumption ? `потребление ${Number(consumption.toFixed(2))}` : '', gear.cooling ? `охлаждение +${gear.cooling}` : '',
-    ].filter(Boolean).join(' · ');
+    const id = this.equipmentSelect.value as EquipmentId;
+    const inspection = this.inspection;
+    const node = this.node;
+    if (!id || !inspection || !node) return;
+    const gear = EQUIPMENT[id];
+    const speed = Number(this.speedInput.value);
+    const current = this.equipmentValue;
+    const setup = inspection.policy?.machinery[node.id];
+    const wear = setup?.wear ?? 0;
+    const spare = id === current ? undefined : inspection.policy?.salvage?.equipment[id]?.[0];
+    const cost = id === current || spare !== undefined ? 0 : equipmentPurchasePrice(inspection.role,id);
+    const cooling = inspection.policy?.status?.cooling ?? 0;
+    const currentHeat = setup?.heat ?? 0;
+    const before = equipmentProfile(node.type,current,this.speedValue,currentHeat,cooling);
+    const after = equipmentProfile(node.type,id,speed,currentHeat,Math.max(0,cooling - before.cooling + gear.cooling));
+    const fits = footprintFits(inspection.state,inspection.policy ?? { machinery:{}, imports:[], charge:0 },node.id,id);
+    const missing = gear.research && !inspection.research.some(tech => tech === gear.research);
+    const reason = missing ? 'Откройте технологию «' + getResearch(gear.research as ResearchId).name + '»'
+      : !fits ? 'Не помещается. Освободите соседние клетки.'
+        : cost > inspection.state.credits ? 'Не хватает кредитов.' : '';
+    const format = (n:number) => Number(n.toFixed(3)).toLocaleString('ru');
+    const stat = (name:string, next:number, previous:number) => {
+      const delta = Number((next-previous).toFixed(3));
+      return `<span>${name}</span><b>${format(next)}</b><span>${delta ? (delta > 0 ? '+' : '') + format(delta) : '—'}</span>`;
+    };
+    const generator = node.type === 'generator';
+    const rows = [
+      stat('Площадь, кл.',after.area,before.area),
+      stat(generator ? 'Выработка' : 'Потребление',after.power,before.power),
+      generator ? stat('Накопитель',after.capacity,before.capacity) : stat('Скорость, ×',after.speed,before.speed),
+      stat('Охлаждение',after.cooling,before.cooling),
+      ...(generator ? [] : [stat('Нагрев / мин',after.heat,before.heat),stat('Износ / мин',after.wear,before.wear),
+        stat('Износ, %',Math.max(wear,spare ?? 0),wear)]),
+      stat('К оплате, кр.',cost,0),
+    ];
+    const preview = `<div class="gear-comparison"><span>Параметр</span><span>Итог</span><span>Разница</span>${rows.join('')}</div>
+      <small>${spare !== undefined ? 'Из лотка демонтажа. ' : ''}${generator ? 'Вклад в сеть при включении.' : 'За минуту полной нагрузки при текущем нагреве. Износ 100% требует ремонта.'}</small>
+      ${reason ? `<strong>${reason}</strong>` : ''}`;
+    if (this.workshopInfo.dataset.preview !== preview) {
+      this.workshopInfo.innerHTML = preview;
+      this.workshopInfo.dataset.preview = preview;
+    }
+    const selected = this.workshop.querySelector<HTMLButtonElement>('[data-gear][aria-pressed=true]');
+    if (selected?.dataset.gear !== id) {
+      for (const button of this.workshop.querySelectorAll<HTMLButtonElement>('[data-gear]')) {
+        button.setAttribute('aria-pressed', String(button.dataset.gear === id));
+      }
+      this.revealModel();
+    }
+    const apply = this.workshop.querySelector<HTMLButtonElement>('[data-equipment-apply]')!;
+    apply.disabled = inspection.locked || !!reason || (current === id && speed === this.speedValue);
+    apply.textContent = cost ? `Установить · ${cost} кр.` : 'Применить';
   }
 
   private syncRoutingFields(): void {
@@ -389,7 +515,7 @@ export class Inspector {
     }
     this.configureRow.hidden = !['processor','extractor','lift'].includes(building.type);
     this.configureSelect.value = building.type === 'processor' ? building.recipe ?? 'parts' : building.type === 'extractor' ? building.resource ?? 'ore' : building.liftDirection ?? 'up';
-    this.routingControls.hidden = building.type !== 'conveyor';
+    this.routingControls.hidden = this.training || building.type !== 'conveyor';
     if (building.type === 'conveyor') {
       const routing = building.conveyorRouting;
       const routingKey = `${building.id}:${JSON.stringify(routing)}`;
@@ -410,7 +536,7 @@ export class Inspector {
       building.enabled &&
       !brownout &&
       (recipe ? hasIngredients(building) && !building.output?.length : building.type === 'generator' ||
-        (building.type === 'conveyor' ? true : building.buffer.length > 0));
+        (building.type === 'extractor' ? !building.buffer.length : building.buffer.length > 0));
     this.statusEl.textContent = !building.enabled
       ? uiStrings.buildingStatus.disabled
       : brownout
@@ -455,6 +581,8 @@ export class Inspector {
 
   hide(): void {
     this.currentId = null;
+    this.workshopKey = '';
+    this.workshop.querySelector('details.workshop-settings')?.removeAttribute('open');
     this.root.hidden = true;
   }
 

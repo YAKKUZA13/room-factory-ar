@@ -52,6 +52,9 @@ test('move, cancel, collision, rotate and save preserve a building', async ({ pa
   await selectTool(page, 'conveyor');
   await clickCell(page, 6, 4);
   await clickCell(page, 4, 4);
+  // With the conveyor tool active, the occupied extractor cell is selectable
+  // even when a ray through its centre misses the visible mesh.
+  await expect(page.getByTestId('inspector-move')).toBeVisible();
   const original = (await debugState(page)).buildings[0]!;
   const credits = (await debugState(page)).credits;
   await page.getByTestId('inspector-move').click();

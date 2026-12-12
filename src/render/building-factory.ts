@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { LEVEL_HEIGHT, PALETTE } from '../core/constants';
+import { BUILDING_SPECS, LEVEL_HEIGHT, PALETTE } from '../core/constants';
 import type { Building, BuildingType, ConveyorRouting } from '../core/types';
 import type { ConveyorShape } from '../core/conveyor-topology';
 import type { EquipmentId } from '../campaign/content';
@@ -217,7 +217,7 @@ export class BuildingVisual {
 
   setIndustrialAppearance(building: Building, id: EquipmentId | null): void {
     const appearance = id ? industrialAppearance(building, id) : null;
-    const key = appearance ? `${appearance.shape}/${appearance.cells}/${appearance.trim}` : '';
+    const key = appearance ? `${appearance.equipment}/${appearance.shape}/${appearance.cells}/${appearance.trim}` : '';
     if (key === this.equipmentKey) return;
     this.equipmentKey = key;
     this.equipment?.dispose();
@@ -236,7 +236,11 @@ export class BuildingVisual {
     this.group.add(this.equipment.group);
   }
 
-  update(building: Building, elapsedSeconds: number, brownout: boolean, reducedMotion = false, paused = false, wear = 0): void {
+  setMuted(muted: boolean): void {
+    this.equipment?.setMuted(muted);
+  }
+
+  update(building: Building, elapsedSeconds: number, brownout: boolean, reducedMotion = false, paused = false, wear = 0, rate = 1): void {
     const dt = Math.max(0, Math.min(0.1, elapsedSeconds - this.lastElapsed));
     this.lastElapsed = elapsedSeconds;
     if (building.conveyorRouting?.mode === 'buffer') {
@@ -244,7 +248,7 @@ export class BuildingVisual {
         (mark as THREE.Mesh).material = index < building.buffer.length ? this.materials.teal : this.materials.graphite;
       }
     }
-    const motionElapsed = reducedMotion ? 0 : elapsedSeconds;
+    const motionElapsed = reducedMotion ? 0 : elapsedSeconds * rate;
     const powered = building.enabled && !brownout;
     const age = Math.max(0, elapsedSeconds - this.spawnAtSeconds);
     const spawnT = Math.min(1, age / 0.28);
@@ -256,45 +260,57 @@ export class BuildingVisual {
     for (const material of this.ledMaterials) material.color.setHex(color);
 
     this.flash?.update(dt);
+    const cycle = building.type === 'processor' ? recipeOf(building).seconds : BUILDING_SPECS[building.type].cycleSeconds;
+    const progress = cycle ? Math.min(1,building.progress/cycle) : 0;
     const busy = building.type === 'processor' ? hasIngredients(building) && !building.output?.length
-      : building.type === 'generator' || building.type === 'extractor' || !!building.buffer.length;
-    this.equipment?.update(motionElapsed, powered && !paused && wear < 100 && busy, building.enabled, wear >= 100);
+      : building.type === 'extractor' ? !building.buffer.length
+        : building.type === 'generator' || !!building.buffer.length && progress < 1;
+    const running = powered && !paused && wear < 100 && busy;
+    this.equipment?.update(motionElapsed, running, building.enabled, wear >= 100, progress, reducedMotion);
 
     switch (building.type) {
       case 'lift':
         this.cargo?.show(building.buffer[0]);
         break;
       case 'generator':
-        if (this.rotor && building.enabled) {
+        if (this.rotor && running) {
           this.rotor.rotation.y = motionElapsed * 2.4;
         }
         break;
       case 'extractor':
-        this.cargo?.show(building.resource);
-        if (this.drill) {
-          this.drill.rotation.y = motionElapsed * (powered ? 9 : 0.4);
-          this.drill.position.y = 0.2 + Math.sin(motionElapsed * 6) * (powered ? 0.012 : 0.002);
+        this.cargo?.show(building.buffer[0]);
+        if (this.drill && running) {
+          this.drill.rotation.y = motionElapsed * 9;
+          this.drill.position.y = 0.2 + Math.sin(motionElapsed * 6) * .012;
         }
         for (const piston of this.pistons) {
           piston.group.position.y =
             piston.restY +
-            (powered && building.buffer.length === 0
+            (running
               ? Math.sin(motionElapsed * piston.speed) * piston.amplitude
               : 0);
         }
         break;
       case 'processor': {
         const recipe = recipeOf(building);
-        this.cargo?.show(recipe.group ? (recipe.output ?? recipe.inputs[0]) : undefined);
+        const held = building.output?.[0] ?? building.buffer[0];
+        const forming = running && progress >= .7 ? recipe.output : undefined;
+        this.cargo?.show(forming || held);
+        if (this.cargo && this.equipment) {
+          const loaded = !!building.output?.length;
+          const size = forming ? .6 + progress*.35 : loaded ? 1 : .76;
+          this.cargo.group.scale.setScalar(size);
+          this.cargo.group.position.set(0,loaded ? .27 : .84,loaded ? .39 : .2);
+        }
         for (const piston of this.pistons) {
-          const active = powered && building.buffer.length > 0;
+          const active = running;
           piston.group.position.y =
             piston.restY + (active ? Math.sin(motionElapsed * piston.speed) * piston.amplitude : 0);
         }
         break;
       }
       case 'conveyor':
-        this.conveyor?.update(building, motionElapsed, powered && !paused);
+        this.conveyor?.update(building, motionElapsed, running);
         break;
     }
   }

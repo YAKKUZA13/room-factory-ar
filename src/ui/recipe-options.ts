@@ -16,6 +16,8 @@ function recipeOptions(campaign: boolean): string {
   ].join('');
 }
 
+export const LESSON_RESOURCE = `<option value="ore">${ITEM_LABELS.ore}</option>`;
+export const LESSON_RECIPE = `<option value="plate">${RECIPES.plate.label}</option>`;
 export const RESOURCE_OPTIONS = resourceOptions(false);
 export const RECIPE_OPTIONS = recipeOptions(false);
 export const CAMPAIGN_RESOURCE_OPTIONS = resourceOptions(true);

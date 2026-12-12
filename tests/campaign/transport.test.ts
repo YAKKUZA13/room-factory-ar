@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Sector, TransportId } from '../../src/campaign/content';
-import { flightEndpoints, startFlight } from '../../src/campaign/flight';
+import { flightEndpoints, reverseLoadedLeg, startFlight } from '../../src/campaign/flight';
 import type { Drone, Faction, Warehouse } from '../../src/campaign/model';
 import { departureBlock, estimateTrip, plannedFlightLeg, routeInRange } from '../../src/campaign/transport';
 import { createWorld } from '../../src/campaign/world-model';
@@ -72,6 +72,20 @@ describe('terrain-aware transport', () => {
     expect(flightEndpoints(drone, 21).waypoints).toEqual([3, 4]);
     state.world.sectors[1]!.rail = true;
     expect(estimateTrip(state, drone, home, to)).toMatchObject({ fee: 10, minutes: 14, inRange: true, surcharges: [] });
+  });
+
+  it('turns the loaded leg around at its current position with reversed railway waypoints', () => {
+    const { state, home, to, drone } = network('train');
+    startFlight(drone, 10, home, plannedFlightLeg(state, drone, home, to));
+    drone.phase = 'outbound';
+    const before = flightEndpoints(drone, 16);
+    expect(reverseLoadedLeg(drone, 16)).toBe(true);
+    drone.phase = 'returning';
+    const after = flightEndpoints(drone, 16);
+    expect(after).toMatchObject({ from: to.id, to: home.id, waypoints: [4, 3] });
+    expect(after.progress).toBeCloseTo(1 - before.progress);
+    expect(drone.until).toBe(22);
+    expect(flightEndpoints(drone, 22).progress).toBe(1);
   });
 
   it('keeps the legacy simplified campaign fare and travel time', () => {

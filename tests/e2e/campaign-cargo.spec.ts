@@ -1,0 +1,30 @@
+import { expect, test } from '@playwright/test';
+
+test('compare one Cargo-02 and change throughput without placing an order', async ({ page, isMobile }, info) => {
+  await page.setViewportSize(isMobile ? { width:390, height:844 } : { width:1440, height:900 });
+  await page.goto('./');
+  await page.getByRole('link', { name:'Одиночная кампания', exact:true }).click();
+  await page.getByRole('button', { name:'Начать кампанию', exact:true }).click();
+  await page.getByRole('link', { name:'Флот', exact:true }).click();
+  await expect(page.getByRole('button', { name:'Переоборудовать дрон в Cargo-02' })).toBeDisabled();
+  await page.getByRole('link', { name:'Сравнить способы сборки' }).click();
+  const hub = page.locator('[data-cargo-path=hub]');
+  const factory = page.locator('[data-cargo-path=factory]');
+  await expect(hub).toBeInViewport({ ratio:0.9 });
+  await expect(hub).toContainText('Телеметрия');
+  await expect(hub).toContainText('65,5 с');
+  await expect(factory).toContainText('97,5 с');
+  await page.screenshot({ scale:'css', path:info.outputPath('cargo.png') });
+  await hub.getByText('Сырьё, цены и доставка').click();
+  await expect(hub.getByText(/Нет цены или объёма/)).toBeVisible();
+  await page.locator('#cargo-recipes').selectOption('base');
+  await expect(hub).toContainText('82,5 с');
+  await expect(hub.getByText(/Нет цены или объёма/)).toBeVisible();
+  await expect(factory).toContainText('101,5 с');
+  await page.locator('#cargo-calculator [name=motors]').fill('2');
+  await page.locator('#cargo-calculator [name=drone]').fill('3');
+  await expect(page.locator('#cargo-calculator-result strong')).toHaveText(['2 БПЛА/ч','3 БПЛА/ч']);
+  expect(await page.locator('#cargo-comparison').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.getByRole('link', { name:'К флоту', exact:true }).click();
+  await expect(page.locator('#campaign-commission-bill')).toContainText('Комплект моторов'.toLowerCase());
+});

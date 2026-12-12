@@ -77,6 +77,8 @@ export interface DiagnosticsSnapshot {
   fps: number;
   frameTimeP95: number;
   drawCalls: number;
+  geometries?: number;
+  textures?: number;
   triangles: number;
   visibleMeshes: number;
   buildings: number;
@@ -88,7 +90,7 @@ export interface DiagnosticsSnapshot {
   appVersion: string;
   commit: string;
   device: string;
-  factory: FactoryState;
+  factory: Pick<FactoryState, 'credits' | 'totalPartsSold'>;
   extra?: Record<string, unknown>;
 }
 
@@ -178,8 +180,14 @@ export class DiagnosticsPanel {
       appVersion: snapshot?.appVersion ?? 'unknown',
       commit: snapshot?.commit ?? 'unknown',
       note: 'No camera frames, no personal data, no geolocation.',
-      snapshot,
-      log: this.log.all(),
+      snapshot: snapshot && {
+        mode: snapshot.mode, sdkState: snapshot.sdkState, camera: snapshot.camera, slam: snapshot.slam,
+        markerStatus: snapshot.markerStatus, anchor: snapshot.anchor.kind,
+        poseTranslationErrorMeters: snapshot.poseTranslationErrorMeters, poseAngleErrorDegrees: snapshot.poseAngleErrorDegrees,
+        fps: snapshot.fps, frameTimeP95: snapshot.frameTimeP95, drawCalls: snapshot.drawCalls,
+        triangles: snapshot.triangles, buildings: snapshot.buildings, activeItems: snapshot.activeItems,
+      },
+      log: this.log.all().map(({ level, category, message }) => ({ level, category, message })),
     };
     triggerDownload(
       `room-factory-diagnostics-${new Date().toISOString().slice(0, 19).replaceAll(':', '-')}.json`,

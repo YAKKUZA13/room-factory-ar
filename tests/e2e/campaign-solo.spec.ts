@@ -10,9 +10,9 @@ test('opens, edits and resumes the local campaign without a server account', asy
   await page.getByRole('link', { name: 'Одиночная кампания', exact: true }).click();
   await expect(page.getByText('Одиночная кампания', { exact: true })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Голосования', exact: true })).toHaveCount(0);
-  const specialization = page.locator('#solo-specialization').getByRole('combobox', { name: 'Специализация', exact: true });
-  await specialization.selectOption('controller');
-  await page.getByRole('button', { name: 'Выбрать', exact: true }).click();
+  const specialization = page.locator('#solo-specialization').getByRole('radio', { name: 'Электроника', exact: true });
+  await specialization.click();
+  await expect(specialization).toBeChecked();
   await page.getByRole('link', { name: 'Завод', exact: true }).click();
   await expect(page.locator('.campaign-specialization')).toContainText('Первый выпуск · Контроллер');
   const start = page.getByRole('button', { name: 'Начать кампанию', exact: true });

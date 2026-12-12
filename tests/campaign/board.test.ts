@@ -1,5 +1,7 @@
+import { factoryPolicy } from '../../src/campaign/world-model';
+import { factoryIssues, returnPoint, returnRows } from '../../src/campaign/return-summary';
 import { describe, expect, it } from 'vitest';
-import { boardReadMarker, factionBoardTasks, unreadBoardEvents } from '../../src/campaign/board';
+import { storageKey, boardReadMarker, factionBoardTasks, unreadBoardEvents } from '../../src/campaign/board';
 import { neighbors } from '../../src/campaign/content';
 import { campaignView, createCampaign, joinCampaign, warehouse } from '../../src/campaign/engine';
 import { factoryId, operationWarehouse, type Contract } from '../../src/campaign/model';
@@ -52,5 +54,59 @@ describe('faction board', () => {
     state.events.push(visible, { minute: 20, faction: 'relay', message: 'Прибыла тайная поставка' },
       { minute: 20, faction: null, message: 'Открыт новый сектор' });
     expect(unreadBoardEvents(view(), marker)).toEqual([visible, { minute: 20, faction: null, message: 'Открыт новый сектор' }]);
+  });
+});
+
+describe('return summary',()=>{
+  it('scopes read positions by season, profile, faction and campaign mode',()=>{
+    const {view}=fixture();
+    const snapshot=view();
+    const keys=new Set([storageKey(snapshot,'solo'),storageKey(snapshot,'multiplayer')]);
+    snapshot.player.id='another';
+    keys.add(storageKey(snapshot,'multiplayer'));
+    snapshot.player.faction='relay';
+    keys.add(storageKey(snapshot,'multiplayer'));
+    snapshot.world!.season++;
+    keys.add(storageKey(snapshot,'multiplayer'));
+    expect(keys.size).toBe(5);
+  });
+
+  it('distinguishes pause, grid loss, raw material and capacity, without counting reserves twice',()=>{
+    const {player,state,view}=fixture();
+    const factory=warehouse(state,factoryId(player.id));
+    const baseline=returnPoint(view());
+    expect(returnRows(view(),baseline)).toEqual([]);
+    player.factory.isPaused=true;
+    expect(factoryIssues(view())[0]?.label).toContain('паузе');
+    player.factory.isPaused=false;
+    factoryPolicy(player).status={supply:1,demand:2,brownout:true,cooling:0};
+    expect(factoryIssues(view())[0]?.label).toContain('мощности');
+    factoryPolicy(player).status!.brownout=false;
+    factory.stock={steel:factory.capacity-4};
+    factory.reservations={booked:{steel:4}};
+    const rows=returnRows(view(),baseline);
+    expect(rows[0]?.label).toContain('Склад заполнен');
+    expect(rows[0]?.label).toContain(factory.capacity+'/'+factory.capacity);
+    expect(rows.find(row=>row.href==='#production/stock')?.label).toContain('В резерве 4');
+    const read=boardReadMarker(view());
+    expect(unreadBoardEvents(view(),read)).toEqual([]);
+    state.minute+=360;
+    expect(returnRows(view(),read.point!)).toEqual([]);
+    state.events.push({minute:state.minute,faction:'foundry',message:'Событие'});
+    const newer=boardReadMarker(view());
+    state.minute--;
+    expect(unreadBoardEvents(view(),newer)).toHaveLength(0);
+  });
+
+  it('does not present a previously read ballot again until it becomes urgent',()=>{
+    const {state,view}=fixture();
+    state.factionProposals=[{id:'ballot',author:'ally',faction:'foundry',status:'pending',votes:[],createdMinute:5,expiresMinute:365,
+      season:1,command:{type:'world',command:{action:'funding',quantity:45}}}];
+    const seen=returnPoint(view());
+    state.minute=304;
+    expect(returnRows(view(),seen)).toHaveLength(0);
+    state.minute=305;
+    expect(returnRows(view(),seen)[0]).toMatchObject({urgent:true,href:'#votes/ballot'});
+    expect(returnRows(view(),returnPoint(view()))).toHaveLength(0);
   });
 });

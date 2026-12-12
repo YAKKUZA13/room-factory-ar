@@ -38,6 +38,7 @@ describe('territorial asset transfer', () => {
     advanceCampaign(state, captureAt - 1, 1);
     expect(outbound.cargo.coal).toBe(2);
     expect(outbound.phase).toBe('outbound');
+    parked.lastUnload = {minute:state.minute, warehouse:ownHub.id, contract:'private', cargo:{ore:2}, returning:false};
     depot.stock.composite = 5;
     world.regionalLines.push({ sector: sector.id, faction: owner.faction, recipe: 'plate', warehouse: depot.id });
     owner.factory.credits = 713;
@@ -53,6 +54,7 @@ describe('territorial asset transfer', () => {
     expect(depot).toMatchObject({ faction: victor.faction, stock: { plastic: 9, composite: 5 } });
     expect(world.regionalLines[0]).toMatchObject({ faction: victor.faction, warehouse: depot.id });
     expect(parked.faction).toBe(victor.faction);
+    expect(parked.lastUnload).toBeUndefined();
     expect(outbound.route?.from).toBe(original.id);
     expect(campaignView(state, owner, 1).warehouses).not.toContain(original);
     expect(campaignView(state, victor, 1).warehouses).toContain(original);

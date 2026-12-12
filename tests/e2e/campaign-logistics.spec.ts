@@ -12,7 +12,7 @@ import { factoryId, FACTIONS, ROLES, type CampaignCommand, type CampaignView } f
 
 test('four players per faction approve and deliver direct orders between real factories', async ({ browser, playwright }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile-chromium', 'Eight independent browsers use a mix of desktop and mobile layouts.');
-  test.setTimeout(90_000);
+  test.setTimeout(120_000);
   const folder = await mkdtemp(join(tmpdir(), 'room-factory-logistics-'));
   const request = await playwright.request.newContext();
   const contexts: Awaited<ReturnType<typeof browser.newContext>>[] = [];
@@ -100,7 +100,7 @@ test('four players per faction approve and deliver direct orders between real fa
       const contract = (await state(sender.key)).contracts.find(order => order.requestedSupplier === sender.initial.player.id)!;
       const page = sender.page;
       await page.getByRole('link', { name: 'Задачи', exact: true }).click();
-      await page.locator(`a[href="#market/${encodeURIComponent(contract.id)}"]`).click();
+      await page.getByRole("link",{name:"Открыть контракт",exact:true}).click();
       await page.getByRole('button', { name: 'Подтвердить и зарезервировать груз', exact: true }).click();
       await expect.poll(async () => ownStore(await state(sender.key)).reservations?.[contract.id]?.[good]).toBe(1);
       await page.getByRole('link', { name: 'Карта', exact: true }).click();
@@ -130,6 +130,12 @@ test('four players per faction approve and deliver direct orders between real fa
       expect(vehicle).toMatchObject({ phase: 'pickup', cargo: {} });
       expect(underway.warehouses.find(store => store.id === from.id)?.reservations?.[vehicle.id]?.[good]).toBe(1);
       expect(vehicle?.flight?.at(-1)?.warehouse).toBe(to.id);
+      const trackingLink = page.locator('#campaign-contracts a[href="#territory/vehicle/' + encodeURIComponent(vehicle.id) + '"]');
+      await expect(trackingLink).toHaveCount(1);
+      await page.getByRole('link',{name:'Рынок',exact:true}).click();
+      await trackingLink.click();
+      await expect(page.locator('.trip-strip')).toBeVisible();
+      await expect(page.locator('.frontier-drone[aria-pressed=true]')).toHaveAttribute('data-aircraft',vehicle.id);
       await expect.poll(async () => ownStore(await state(recipient.key)).stock[good], { timeout: 25_000 }).toBe(1);
       await expect.poll(async () => (await state(sender.key)).drones.find(drone => drone.id === vehicle.id)?.trips).toBe(1);
       const source = await state(sender.key);
@@ -143,6 +149,38 @@ test('four players per faction approve and deliver direct orders between real fa
     await expect(host.page.locator('.frontier-scene')).toHaveAttribute('data-detail', 'site');
     await expect(host.page.locator('.frontier-factory-site[data-personal=true]')).toBeVisible();
     await host.page.screenshot({ path: testInfo.outputPath('industrial-park.png') });
+
+    // Use the same live 4v4 campaign to check the municipal shortcut and an actual mobile vote.
+    const before = await state(host.key);
+    await host.page.getByRole('link', { name: 'Задачи', exact: true }).click();
+    const card = host.page.locator('#board-municipal');
+    await card.getByRole('button', { name: 'Принять муниципальный заказ' }).click();
+    await card.getByRole('link', { name: 'Назначить рейс' }).click();
+    const review = host.page.locator('.municipal-review');
+    await expect(review).toContainText('51%');
+    await review.getByRole('button', { name: 'Предложить рейс' }).click();
+    const tracking = host.page.locator('.frontier-context .municipal-card');
+    await expect(tracking).toContainText('за 1 из 3');
+    const pending = await state(host.key);
+    const order = pending.contracts.find(entry => entry.municipal && entry.supplier === host.initial.player.id)!;
+    expect(ownStore(pending).reservations?.[order.id]).toEqual({ airframe: 4 });
+    expect((await state(players[4]!.key)).contracts.some(entry => entry.id === order.id)).toBe(false);
+    const approve = async (page: Page) => {
+      await page.getByRole('link', { name: 'Голосования', exact: true }).click();
+      const proposal = page.locator('[data-faction-proposal]').filter({ hasText: 'заказ ' + order.id });
+      await proposal.getByRole('button', { name: 'За', exact: true }).click();
+      await expect(proposal).toContainText('Ваш голос · за');
+    };
+    await approve(team.recipient.page);
+    await expect(tracking).toContainText('за 2 из 3');
+    await expect(host.page.locator('.campaign-message')).toBeHidden();
+    expect((await state(host.key)).drones.some(vehicle => vehicle.route?.contract === order.id)).toBe(false);
+    await host.page.screenshot({ path: testInfo.outputPath('municipal-vote.png') });
+    await approve(team.voter.page);
+    await expect(tracking).toContainText('+72 кр.', { timeout: 25000 });
+    await expect(host.page.locator('.campaign-message')).toBeHidden();
+    expect((await state(host.key)).player.factory.credits).toBe(before.player.factory.credits + 72);
+    await host.page.screenshot({ path: testInfo.outputPath('municipal-receipt.png') });
   } finally {
     await Promise.all(contexts.map(context => context.close()));
     if (server) await new Promise<void>((resolve, reject) => server!.httpServer.close(error => error ? reject(error) : resolve()));
@@ -155,7 +193,8 @@ test('four players per faction approve and deliver direct orders between real fa
   }
 });
 
-test('a map snapshot with 700 factories per side opens a park without drawing every factory at once', async ({ page }, testInfo) => {
+test('a map snapshot with 700 factories per side opens a park without drawing every factory at once', async ({ page,isMobile }, testInfo) => {
+  await page.setViewportSize(isMobile ? {width:390,height:844} : {width:1440,height:900});
   const campaign = createCampaign();
   const viewer = joinCampaign(campaign, 'pilot', 'Наблюдатель', 'foundry', 'airframe');
   for (const faction of FACTIONS) {

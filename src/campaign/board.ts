@@ -1,13 +1,17 @@
+import { returnLinks, returnPoint, returnRows, validPoint, type ReturnPoint } from './return-summary';
+import type { CampaignMode } from './access';
 import { ITEM_LABELS } from '../core/recipes';
 import { neighbors } from './content';
+import { depositFor } from './factory-flow';
 import { frontDeploymentSources } from './front';
-import { VEHICLE_STATUS } from './frontier-map';
-import { proposalStatus } from './governance';
-import { FACTIONS, hubId, type CampaignView, type Contract, type Good } from './model';
+import { vehicleStatus } from './vehicle-labels';
+import { orderBallot, waitingVotes, isNextSeasonCommand } from './governance';
+import { FACTIONS, factoryId, hubId, type CampaignView, type Contract, type Good } from './model';
+import { describe } from './governance-ui';
 import { safe } from './world-ui';
 
 type BoardEvent = CampaignView['events'][number];
-interface ReadMarker { minute: number; events: string[] }
+interface ReadMarker { minute: number; events: string[]; point?: ReturnPoint; initial?: boolean }
 
 function isFactionEvent(event: BoardEvent, view: CampaignView): boolean {
   return event.faction === null || event.faction === view.player.faction;
@@ -18,12 +22,13 @@ function eventKey(event: BoardEvent): string {
 }
 
 export function boardReadMarker(view: CampaignView): ReadMarker {
-  return { minute: view.minute, events: view.events.filter(event => isFactionEvent(event, view) && event.minute === view.minute).map(eventKey) };
+  return { minute: view.minute, point:returnPoint(view), events: view.events.filter(event => isFactionEvent(event, view) && event.minute === view.minute).map(eventKey) };
 }
 
 export function unreadBoardEvents(view: CampaignView, marker: ReadMarker | null): BoardEvent[] {
   const remaining = new Map<string, number>();
-  const cutoff = marker && marker.minute <= view.minute ? marker.minute : -1;
+  if (marker && (marker.minute>view.minute || (marker.point?.sequence ?? 0)>(view.sequence ?? 0))) return [];
+  const cutoff = marker?.minute ?? -1;
   for (const key of marker?.events ?? []) remaining.set(key, (remaining.get(key) ?? 0) + 1);
   return view.events.filter(event => {
     if (!isFactionEvent(event, view) || event.minute < cutoff) return false;
@@ -38,11 +43,9 @@ export function unreadBoardEvents(view: CampaignView, marker: ReadMarker | null)
 
 function contractStatus(view: CampaignView, contract: Contract): string {
   const vehicle = view.drones.find(drone => drone.faction === contract.faction && drone.route?.contract === contract.id);
-  if (vehicle) return vehicle.waitingFor || VEHICLE_STATUS[vehicle.phase];
-  if (view.factionProposals?.some(proposal => proposal.faction === contract.faction && proposal.season === view.world?.season
-    && proposal.command.type === 'route' && proposal.command.contract === contract.id && proposalStatus(proposal, view) === 'pending')) {
-    return 'Рейс на голосовании';
-  }
+  if (vehicle) return vehicle.waitingFor || vehicleStatus(vehicle);
+  const ballot = orderBallot(view, contract.id, contract.faction);
+  if (ballot) return ballot.status === 'executed' ? 'В плане снабжения' : 'Рейс на голосовании';
   const reserved = view.warehouses.reduce((total, warehouse) =>
     total + (warehouse.faction === contract.faction ? warehouse.reservations?.[contract.id]?.[contract.good] ?? 0 : 0), 0);
   if (reserved > 0) return `Зарезервировано ${reserved} ед. · ждёт рейса`;
@@ -106,16 +109,34 @@ export function factionBoardTasks(view: CampaignView) {
 
 function time(minutes: number): string {
   const hours = Math.floor(minutes / 60);
+  if (hours && minutes%60===0) return hours+' ч';
   return `${hours ? hours + ' ч ' : ''}${minutes % 60} мин`;
 }
 
-function storageKey(view: CampaignView): string {
-  return `room-factory:board-read:${view.player.id}:${view.player.faction}:${view.world?.season ?? 0}:${view.startedAt ?? 'lobby'}`;
+export function storageKey(view: CampaignView, mode: CampaignMode): string {
+  return `room-factory:board-read:${mode}:${view.player.id}:${view.player.faction}:${view.world?.season ?? 0}:${view.startedAt ?? 'lobby'}`;
+}
+
+function clearPreviousSeasons(view: CampaignView, mode: CampaignMode): void {
+  const season = view.world?.season ?? 0;
+  if (season < 2) return;
+  const prefixes = [mode + ':', ''].map(prefix => 'room-factory:board-read:' + prefix + view.player.id + ':');
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      const prefix = prefixes.find(value => key.startsWith(value));
+      if (!prefix) continue;
+      const [side, previous] = key.slice(prefix.length).split(':');
+      if (FACTIONS.some(faction => faction === side) && Number(previous) < season) localStorage.removeItem(key);
+    }
+  } catch { /* Storage is optional. Read markers are scoped even when deletion fails. */ }
 }
 
 function loadMarker(key: string): ReadMarker | null {
   try {
     const marker: ReadMarker | null = JSON.parse(localStorage.getItem(key) ?? 'null');
+    if (marker?.point && !validPoint(marker.point)) delete marker.point;
     return marker && Number.isSafeInteger(marker.minute) && marker.minute >= 0
       && Array.isArray(marker.events) && marker.events.every(event => typeof event === 'string') ? marker : null;
   } catch {
@@ -123,9 +144,27 @@ function loadMarker(key: string): ReadMarker | null {
   }
 }
 
-export function mountFactionBoard(root: HTMLElement): (view: CampaignView) => void {
+export function mountFactionBoard(root: HTMLElement, summary:HTMLElement, mode:CampaignMode): (view: CampaignView) => void {
+  summary.innerHTML = `<details><summary><b>Пока вас не было</b><span></span></summary>
+    <div class="return-links"></div>
+    <details class="return-more"><summary></summary><div class="return-links"></div></details>
+    <div class="campaign-row"><button type="button" class="btn btn--small">Прочитано</button>
+    <a class="btn btn--small" href="#tasks">Все задачи</a></div>
+    <small>Точка чтения хранится в этом браузере.</small></details>`;
+  const panel = summary.querySelector('details')!;
+  const more = summary.querySelector<HTMLDetailsElement>('.return-more')!;
+  let returning = false;
+  document.addEventListener('visibilitychange',()=>{
+    if (document.hidden) returning = true;
+  });
+  let previousLinks = '';
+  let previousExtra = '';
+  let sessionOnly = false;
   root.innerHTML = `<h2>Задачи фракции</h2>
     <div class="campaign-row"><a href="#production" class="btn">Выпуск и склад завода</a></div>
+    <div id="board-votes"></div>
+    <div id="board-supply"></div>
+    <div id="board-municipal"></div>
     <div id="board-tasks"></div>
     <h3>Последние изменения</h3>
     <div class="campaign-row">
@@ -144,7 +183,27 @@ export function mountFactionBoard(root: HTMLElement): (view: CampaignView) => vo
 
   function drawEvents(view: CampaignView): void {
     const unread = unreadBoardEvents(view, marker);
-    markRead.disabled = unread.length === 0;
+    const point = marker?.point;
+    const rows = point && !view.catchUpTo ? returnRows(view,point) : [];
+    if (!view.catchUpTo && !rows.length && unread.length && !marker?.initial && point && view.minute>=point.minute)
+      rows.push({label:'Новые события в хронике · '+unread.length,href:'#journal/events'});
+    summary.hidden = !rows.length;
+    markRead.disabled = !!view.catchUpTo || (!unread.length && !rows.length && point?.minute===view.minute);
+    if (!view.catchUpTo && point) {
+      const elapsed = view.minute-point.minute;
+      panel.querySelector('summary span')!.textContent = (elapsed>0 ? 'За '+time(elapsed)+' · ' : '') + rows.length;
+      if (!rows.length) panel.open = more.open = false;
+      if (returning) {
+        panel.open = !!rows.length && (elapsed>0 || !marker?.initial);
+        returning = false;
+      }
+      const main = returnLinks(rows.slice(0,4));
+      const extra = returnLinks(rows.slice(4));
+      if (previousLinks!==main) panel.querySelector('.return-links')!.innerHTML = previousLinks = main;
+      if (previousExtra!==extra) more.querySelector('.return-links')!.innerHTML = previousExtra = extra;
+      more.hidden = !extra;
+      more.querySelector('summary')!.textContent = 'Остальные изменения · '+Math.max(0,rows.length-4);
+    }
     const list = unread.slice(-8).reverse().map(event => `<li><time>${time(event.minute)}</time><span>${safe(event.message)}</span></li>`).join('');
     const markup = list ? `<ol class="campaign-events">${list}</ol>${unread.length > 8 ? `<p>Показано 8 из ${unread.length} доступных событий.</p>` : ''}`
       : '<p>Новых событий нет.</p>';
@@ -153,30 +212,79 @@ export function mountFactionBoard(root: HTMLElement): (view: CampaignView) => vo
     events.innerHTML = markup;
   }
 
-  markRead.addEventListener('click', () => {
-    if (!latest) return;
-    marker = boardReadMarker(latest);
-    try { localStorage.setItem(key, JSON.stringify(marker)); } catch { /* Keep the read marker for this session. */ }
+  function store(next:ReadMarker) {
+    const saved = loadMarker(key);
+    const before = saved?.point;
+    const after = next.point!;
+    if (before && (before.sequence>after.sequence || before.minute>after.minute ||
+      before.sequence===after.sequence && before.minute===after.minute && (next.initial || saved!.events.length>next.events.length))) {
+      marker = saved;
+      return;
+    }
+    marker = next;
+    try { localStorage.setItem(key, JSON.stringify(next)); } catch {
+      sessionOnly = true;
+      panel.querySelector('small')!.textContent = 'Хранилище недоступно. Точка чтения действует до закрытия страницы.';
+    }
+  }
+
+  function acknowledge() {
+    if (!latest || latest.catchUpTo) return;
+    store(boardReadMarker(latest));
+    panel.open = more.open = false;
+    drawEvents(latest);
+  }
+  markRead.addEventListener('click',acknowledge);
+  panel.querySelector('button')!.addEventListener('click',acknowledge);
+  window.addEventListener('storage',event=>{
+    if (!latest || event.key!==key || sessionOnly) return;
+    marker = loadMarker(key);
     drawEvents(latest);
   });
 
   return view => {
     latest = view;
-    const scope = storageKey(view);
+    const scope = storageKey(view,mode);
     if (key !== scope) {
+      clearPreviousSeasons(view, mode);
       key = scope;
-      marker = loadMarker(key);
+      sessionOnly = false;
+      returning = true;
+      panel.open = more.open = false;
+      marker = loadMarker(key) ?? loadMarker(key.replace('board-read:'+mode+':','board-read:'));
     }
+    // Establish a baseline once. No background poll acknowledges an event.
+    if (!marker?.point && !view.catchUpTo && view.startedAt!==null) {
+      store({...marker, minute:marker?.minute ?? 0, events:marker?.events ?? [], point:returnPoint(view), initial:true});
+    }
+    const waiting = waitingVotes(view, view.player);
+    const urgent = root.querySelector<HTMLElement>('#board-votes')!;
+    const links = waiting.length ? `<h3>Ждут вашего голоса · ${waiting.length}</h3>
+      ${waiting.slice(0, 3).map(entry => `<a href="#votes/${encodeURIComponent(entry.id)}">
+        <b>${entry.command.type === 'launch' ? 'Запуск сезона' : isNextSeasonCommand(entry.command) ? 'Новый сезон' : 'Осталось ' + (entry.expiresMinute - view.minute) + ' мин'}</b>
+        ${safe(describe(entry, view))}</a>`).join('')}
+      ${waiting.length > 3 ? '<a href="#votes">Все решения →</a>' : ''}` : '';
+    if (urgent.innerHTML !== links) urgent.innerHTML = links;
+    const factory = view.warehouses.find(store => store.id === factoryId(view.player.id));
+    const shortage = root.querySelector<HTMLElement>('#board-supply')!;
+    const needs = !view.world || !factory ? '' : (view.supplyNeeds ?? []).map(({ good, quantity }) => {
+      const site = depositFor(view, good, factory);
+      return `<article class="supply-need"><strong>Фракции нужно · ${ITEM_LABELS[good]} × ${quantity} на ближайшую партию</strong>
+        <p>Свободного запаса нет. ${site ? site.owner === factory.faction ? 'Организуйте добычу и вывоз.' : 'Нужен доступ к месторождению.'
+          : 'Организуйте производство и поставку на завод.'}</p>
+        <a class="btn btn--small" href="${site ? '#territory/' + site.id : '#production'}">${site ? safe(site.name) + ' · на карте' : 'Проверить производство'}</a></article>`;
+    }).join('');
+    if (shortage.innerHTML !== needs) shortage.innerHTML = needs;
     const backlog = factionBoardTasks(view);
     const markup = view.startedAt === null ? '<p>Задачи появятся после запуска кампании.</p>'
       : view.ended ? '<p>Сезон завершён.</p>' : `
       <h3>Контракты</h3>
-      <div class="campaign-warehouse-grid">${backlog.contracts.map(({ contract, status, destination }) => `<article>
+      <div class="campaign-warehouse-grid">${backlog.contracts.filter(({ contract }) => !contract.municipal || contract.supplier !== view.player.id).map(({ contract, status, destination }) => `<article>
         <h4>${safe(contract.id)} · ${ITEM_LABELS[contract.good]} × ${contract.quantity - contract.accepted}</h4>
         <p>${safe(status)} · ${time(contract.deadline - view.minute)} до срока</p>
         <p>${contract.price} кр./ед.${destination ? ' · ' + safe(destination) : ''}</p>
         <a class="btn btn--small" href="#market/${encodeURIComponent(contract.id)}">Открыть контракт</a>
-      </article>`).join('') || '<p>Открытых контрактов нет.</p>'}</div>
+      </article>`).join('') || '<p>Других открытых контрактов нет.</p>'}</div>
       <h3>Покупатели на бирже</h3>
       <div class="campaign-warehouse-grid">${backlog.bids.map(bid => `<article>
         <h4>${ITEM_LABELS[bid.good]} × ${bid.amount}</h4>

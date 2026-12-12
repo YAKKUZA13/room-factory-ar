@@ -23,3 +23,17 @@ it('previews the real geometry of every module with rotation and invalid tint', 
   }
   renderer.dispose();
 });
+
+it('reclaims AR roots, debug meshes and lighting on repeated scene changes', () => {
+  const renderer = new FactoryRenderer();
+  for (let i=0;i<5;i++) {
+    const scene = new THREE.Scene();
+    const other = new THREE.Group();
+    scene.add(other);
+    renderer.attach(scene);
+    expect(scene.children).toContain(renderer.root);
+    renderer.detach();
+    expect(scene.children).toEqual([other]);
+  }
+  renderer.dispose();
+});

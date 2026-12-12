@@ -9,7 +9,7 @@ import {
 import { hasIngredients, recipeOf } from './recipes';
 import { getEnergyStats } from './economy';
 import { sortedBuildings } from './grid';
-import { commitTransfers, planTransfers } from './logistics';
+import { commitTransfers, planTransfers, transferLayout } from './logistics';
 import { cloneFactoryState } from './state';
 import { recordDailyActivity } from './production';
 import type {
@@ -41,12 +41,23 @@ export function simulateStep(state: FactoryState, dtSeconds: number, day?: strin
   if (state.isPaused) return { state, events: [] };
   if (!Number.isFinite(dtSeconds) || dtSeconds <= 0) return { state, events: [] };
 
-  const next = cloneFactoryState(state);
+  return stepDraft(cloneFactoryState(state), dtSeconds, day, conditions);
+}
+
+/** Campaign ticks already operate on a private draft. Keep live buffer
+ * references for one minute only. Imports/exports still run at each step. */
+export function factoryStepper(draft: FactoryState, day: string, conditions?: SimulationConditions) {
+  const layout = transferLayout(draft);
+  return () => stepDraft(draft, FIXED_DT, day, conditions, layout);
+}
+
+function stepDraft(next: FactoryState, dtSeconds: number, day?: string, conditions?: SimulationConditions,
+  layout?: ReturnType<typeof transferLayout>): StepResult {
   next.simulationTimeSeconds += dtSeconds;
   const brownout = conditions?.brownout ?? getEnergyStats(next).brownout;
   const events: SimulationEvent[] = [];
 
-  for (const building of sortedBuildings(next.buildings)) {
+  for (const building of layout?.sorted ?? sortedBuildings(next.buildings)) {
     if (!building.enabled || conditions?.unpowered?.has(building.id)) continue;
     const rate = conditions?.rates[building.id] ?? 1;
 
@@ -134,8 +145,8 @@ export function simulateStep(state: FactoryState, dtSeconds: number, day?: strin
   }
 
   if (!brownout) {
-    const intents = planTransfers(next, brownout, conditions?.unpowered);
-    events.push(...commitTransfers(next, intents));
+    const intents = planTransfers(next, brownout, conditions?.unpowered, layout);
+    events.push(...commitTransfers(next, intents, layout));
   }
 
   return { state: next, events };

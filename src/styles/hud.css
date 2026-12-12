@@ -118,7 +118,7 @@
 .workshop-recovery p{margin:6px 0;overflow-wrap:anywhere}
 .workshop-settings summary{font:650 12px var(--font-sans);cursor:pointer;padding:7px 0}
 .workshop-settings label{display:grid;gap:4px;font:11px var(--font-sans);margin:7px 0}
-.workshop-settings select{min-height:33px;width:100%;font-size:12px;padding:4px;border:1px solid #819490;background:#edf3f0;color:#233536}
+.workshop-settings select{min-height:40px;width:100%;max-width:none;font-size:12px;padding:4px;border:1px solid #819490;background:#edf3f0;color:#233536}
 .workshop-settings input{width:100%}
 .workshop-settings p{font:10px var(--font-mono);margin:7px 0}
 @media(max-width:700px){.campaign-workshop .inspector-root{left:60px;right:9px;top:auto;width:auto;max-height:calc(100dvh - var(--toolbar-height,200px) - 115px)}}
@@ -127,3 +127,137 @@
 .campaign-workshop .workshop-map-link{pointer-events:auto}
 .campaign-workshop .hud__brand,.campaign-workshop .hud__brand span{color:#e0e9df}
 .campaign-workshop .desktop-hint{color:#c3d1ca}
+
+/* Only the campaign exercise uses the guided, single-floor workbench. */
+.training-workshop .toolbar{grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.training-workshop .placement-hint,.training-workshop .desktop-hint,.training-workshop .energy-warning{display:none}
+.training-workshop .tutorial{top:calc(90px + var(--safe-top));width:282px;pointer-events:auto;background:#edf2f2;border-left:4px solid #177668;padding:9px 12px}
+.training-workshop .tutorial__head{gap:6px}
+.training-workshop .tutorial .eyebrow{flex:1;font-size:11px;letter-spacing:.03em;color:#254d4d}
+.training-workshop .tutorial p{font-size:14px;line-height:1.35;margin:5px 0}
+.training-workshop .tutorial output::before{content:'▱ ';color:#126454}
+.training-workshop .tutorial output{font:600 12px var(--font-mono);padding:5px 7px;background:#d3e2e0;white-space:nowrap}
+.training-workshop .tutorial button{font-size:12px;min-height:32px;padding:4px 6px}
+.training-workshop .tutorial>button{color:#155349;background:#d2e7e2;font-weight:600;padding-inline:12px}
+.training-workshop .lesson-target{outline:3px solid #087063;outline-offset:-2px;box-shadow:inset 0 0 0 4px #d6fff5}
+.training-workshop .lesson-target:focus-visible{outline-offset:2px;outline-color:#a04a09}
+.training-workshop .inspector .tutorial{position:sticky;top:0;width:100%;margin-bottom:8px;z-index:1}
+.training-workshop .inspector-root{top:calc(90px + var(--safe-top));max-height:calc(100% - 130px - var(--safe-top))}
+.training-workshop .inspector-workshop{padding:0;border:0}
+.training-workshop .workshop-ports button{min-height:44px;font-size:15px}
+.training-workshop .inspector__configuration{font-size:11px}
+.training-workshop .inspector__configuration select{max-width:70%}
+.training-workshop .tool__meta{color:#485868}
+.training-workshop .tool[aria-pressed=true] .tool__meta{color:#c6d6df}
+.training-workshop .tool-options{margin-top:5px;padding-top:0}
+.training-workshop .tool-options select{font-size:13px}
+@media(max-width:700px){
+ .training-workshop .tutorial{top:calc(68px + var(--safe-top));left:12px;width:calc(100% - 24px);padding:5px 10px}
+ .training-workshop .tutorial p{font-size:13px}
+ .training-workshop .inspector-root{top:calc(68px + var(--safe-top));left:12px;right:12px;max-height:calc(100dvh - var(--toolbar-height) - var(--safe-top) - var(--safe-bottom) - 92px)}
+ .training-workshop .inspector .tutorial{left:auto}
+ .training-workshop .inspector__head{margin-bottom:6px}
+ .training-workshop .inspector__row{padding-block:4px}
+ .training-workshop .inspector__actions button{min-height:38px}
+ .training-workshop .toolbar-utils{gap:4px}
+ .training-workshop .tool__name{font-size:12px}
+ .training-workshop .tool__meta{font-size:10px}
+}
+@media(max-height:500px) and (orientation:landscape){
+ .training-workshop .tutorial{display:block;left:8px;width:245px;top:70px}
+}
+@media(prefers-reduced-motion:no-preference){
+ .training-workshop .lesson-target{animation:lesson-arrive .32s ease-out}
+ @keyframes lesson-arrive{from{outline-offset:4px}to{outline-offset:-2px}}
+}
+
+.starter-guide {width:272px;background:#edf2f2;border-left:4px solid #177668}
+.starter-guide .eyebrow {color:#265450;font-size:11px;letter-spacing:.02em}
+.starter-guide p {font-size:13px;margin:6px 0}
+.starter-guide .btn {pointer-events:auto;font-size:13px;min-height:40px;width:100%}
+.starter-port {outline:3px solid #087063;outline-offset:1px}
+@media(max-width:700px) {
+  .starter-guide {top:calc(68px + var(--safe-top));width:calc(100% - 24px)}
+  .starter-guide p {font-size:12px;line-height:1.3}
+  .campaign-workshop .game-ui:has(.starter-guide:not([hidden])) .inspector-root {max-height:calc(100dvh - var(--toolbar-height,200px) - 240px - var(--safe-top) - var(--safe-bottom))}
+  .campaign-workshop .game-ui:has(.starter-guide:not([hidden])) .energy-warning {top:192px}
+}
+.starter-guide .starter-dismiss {min-width:32px;height:32px}
+.starter-guide .tutorial__head {margin-top:-5px}
+@media(max-width:700px) {
+  .game-ui:has(.starter-guide:not([hidden])) .inspector__head {position:sticky;top:0;background:var(--panel-solid);z-index:1}
+  .game-ui:has(.starter-guide:not([hidden])) .ar-actions {top:calc(206px + var(--safe-top))}
+}
+.workshop-supply { display:block; margin:6px 0; padding:7px; color:var(--light); background:var(--graphite-soft); border-left:3px solid var(--teal-bright); font:12px/1.35 var(--font-sans) }
+
+.line-picker{position:absolute;top:calc(76px + var(--safe-top));right:24px;width:152px;min-height:40px;padding:0 10px;background:var(--panel-solid);border:1px solid var(--line);font-size:13px;color:var(--light)}
+.gear-models{display:flex;gap:6px;max-width:100%;overflow-x:auto;scroll-snap-type:x proximity;padding-bottom:4px}
+.gear-models button{flex:0 0 calc((100% - 12px)/3);min-width:0;overflow-wrap:anywhere;scroll-snap-align:start;display:grid;align-content:start;text-align:center;padding:3px 4px 6px;background:#eef3f1;color:#263437;border:2px solid #b1c1c0;font-size:11px}
+.gear-models button[aria-pressed=true]{border-color:#09665b;background:#c6e7dc}
+.gear-models canvas{width:100%;height:auto}
+.gear-comparison{display:grid;grid-template-columns:1fr auto auto;gap:4px 10px;margin:9px 0;font:11px var(--font-mono)}
+.gear-comparison :nth-child(3n),.gear-comparison b{text-align:right}
+.gear-comparison :nth-child(-n+3){color:#435754;font-size:10px}
+[data-workshop-spec] small,[data-workshop-spec] strong{display:block;font:11px/1.35 var(--font-sans);margin:7px 0}
+[data-workshop-spec] strong{color:#8e321a;font-weight:650}
+.workshop-settings .btn{min-height:38px;margin:2px 0}
+@media(max-width:700px){
+ .campaign-workshop:not(.training-workshop) .inspector-root{max-height:calc(100dvh - var(--toolbar-height,200px) - 140px - var(--safe-top) - var(--safe-bottom))}
+ .line-picker{top:calc(66px + var(--safe-top));right:10px;width:139px;min-height:40px}
+ .game-ui:has(.starter-guide:not([hidden])) .line-picker{display:none}
+}
+
+.touch-aim {
+  position:absolute;top:0;left:0;z-index:5;pointer-events:none;width:156px;
+  background:#e4ecee;color:#17212b;border:2px solid #26494a;
+  box-shadow:0 3px 14px #102e3560;text-align:center;font:12px/1.5 var(--font-mono)
+}
+.touch-aim>svg {width:100%;display:block;background:#86999e}
+.touch-aim b,.touch-aim span {display:block}
+.tracking-badge {z-index:8;max-width:min(360px,calc(100vw - 42px));border-left:4px solid #176a5d}
+.tracking-badge--warning,.tracking-badge--error {border-left-color:#ac4425}
+.game-ui:has(.tracking-badge:not([hidden])) .ar-actions {visibility:hidden}
+.game-ui:has(.ar-actions:not([hidden])) .line-picker {right:calc(208px + var(--safe-right))}
+@media(min-width:701px) and (min-height:501px) {
+  .game-ui .ar-actions {top:calc(73px + var(--safe-top))}
+}
+@media(max-width:700px) {
+  .game-ui:has(.ar-actions:not([hidden])) .line-picker {top:calc(135px + var(--safe-top));right:calc(12px + var(--safe-right))}
+  .campaign-workshop .hud__stats .stat {padding-inline:3px}
+  .campaign-workshop .hud__stats .stat__label {font-size:7px;letter-spacing:0}
+}
+.hud {left:max(12px,var(--safe-left));right:max(12px,var(--safe-right))}
+@media(max-height:500px) and (orientation:landscape) {
+  .toolbar-root {right:calc(8px + var(--safe-right));bottom:calc(8px + var(--safe-bottom));max-height:calc(100dvh - 78px - var(--safe-top) - var(--safe-bottom));overflow-y:auto}
+  .floor-control {left:calc(8px + var(--safe-left));top:calc(84px + var(--safe-top))}
+  .campaign-workshop:not(.training-workshop) .inspector-root,.game-ui .inspector-root {
+    top:calc(72px + var(--safe-top));left:calc(64px + var(--safe-left));right:auto;bottom:auto;
+    width:min(340px,calc(100vw - 452px - var(--safe-left) - var(--safe-right)));max-height:calc(100dvh - 82px - var(--safe-top) - var(--safe-bottom));overflow:auto;z-index:4
+  }
+  .game-ui:has(.inspector-root:not([hidden])) .line-picker,.game-ui:has(.inspector-root:not([hidden])) .placement-hint {display:none}
+  .game-ui .ar-actions,.game-ui:has(.starter-guide:not([hidden])) .ar-actions {top:calc(68px + var(--safe-top));right:calc(10px + var(--safe-right))}
+  .game-ui:has(.ar-actions:not([hidden])) .toolbar-root {max-height:calc(100dvh - 130px - var(--safe-top) - var(--safe-bottom))}
+  .game-ui:has(.ar-actions:not([hidden])) .line-picker {display:none}
+  .game-ui .placement-hint {bottom:calc(6px + var(--safe-bottom));max-width:40%;left:30%}
+  .touch-aim {width:136px}
+}
+.game-ui:not([hidden]) ~ .mode-badge {top:calc(68px + var(--safe-top));left:calc(12px + var(--safe-left));pointer-events:none}
+.game-ui:has(.tracking-badge:not([hidden])) :is(.tutorial,.energy-warning,.placement-hint,.line-picker) {visibility:hidden}
+.tracking-badge {background:var(--panel-solid);line-height:1.45}
+@media(max-height:500px) and (orientation:landscape) {
+  .game-ui .desktop-hint {display:none}
+  .game-ui .tool__name {font-size:10px;letter-spacing:-.03em}
+  .game-ui .toolbar-root {padding:8px}
+  .game-ui:not([hidden]) ~ .mode-badge {left:calc(9px + var(--safe-left));top:calc(3px + var(--safe-top))}
+  .game-ui .starter-guide {display:block;left:auto;right:calc(8px + var(--safe-right));width:345px;top:calc(72px + var(--safe-top));padding:5px 10px}
+  .starter-guide p {font-size:12px;line-height:1.3;margin:3px 0}
+  .game-ui:has(.starter-guide:not([hidden])) .toolbar-root {max-height:calc(100dvh - 211px - var(--safe-top) - var(--safe-bottom))}
+  .game-ui:has(.starter-guide:not([hidden])) .ar-actions {display:none}
+  .tracking-badge {top:52px;left:auto;right:0}
+}
+
+/* Binding stays in the menu when the inspector occupies the same space. */
+.game-ui:has(.inspector-root:not([hidden])) .ar-actions {display:none}
+@media(max-width:700px) and (orientation:portrait) {
+  .campaign-workshop .game-ui:not([hidden]) ~ .mode-badge {top:calc(100dvh - var(--safe-bottom) - 203px);left:calc(9px + var(--safe-left));writing-mode:vertical-rl;transform:translateY(-100%);padding:4px 2px;font-size:8px}
+}

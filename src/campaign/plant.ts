@@ -76,6 +76,30 @@ export function ratedPower(building: Pick<Building, 'type'>, equipment: Equipmen
   return (Math.abs(BUILDING_SPECS[building.type].power) + EQUIPMENT[equipment].power) * powerMultiplier;
 }
 
+/** One simulation minute. Preview and production share the same thermal and wear model. */
+export function machineMinute(gear: EquipmentId, speed: number, heat: number, cooling: number, load: number) {
+  const generated = load * Math.max(0, 0.3 + 0.14 * EQUIPMENT[gear].power + 1.8 * (speed - 1));
+  const nextHeat = Math.min(100, Math.max(0, heat + generated - 0.4 - cooling / 20));
+  const wear = load * (0.025 + 0.075 * Math.max(0, speed - 1)) * (1 + nextHeat / 50);
+  return { heat: nextHeat, wear };
+}
+
+export function equipmentProfile(type: Building['type'], id: EquipmentId, speed: number, heat: number, cooling: number) {
+  const gear = EQUIPMENT[id];
+  const generator = type === 'generator';
+  const minute = machineMinute(id,speed,heat,cooling,generator ? 0 : 1);
+  return {
+    area:gear.footprint, cooling:gear.cooling, capacity:id === 'capacitor' ? gear.power * 5 : 0,
+    power:generator ? BUILDING_SPECS.generator.power + (id === 'capacitor' ? 0 : gear.power) : ratedPower({type},id,speed),
+    speed:generator ? 0 : machineRate(id,speed,heat),
+    heat:minute.heat - heat, wear:minute.wear,
+  };
+}
+
+export function machineRate(id: EquipmentId, speed: number, heat: number) {
+  return EQUIPMENT[id].speed * speed * Math.max(.25,1-heat/120);
+}
+
 export function plantConditions(state: CampaignState, player: Player): SimulationConditions & { finishMinute(simulatedSeconds: number): void } {
   const policy = factoryPolicy(player);
   const rates: Record<string, number> = Object.create(null);
@@ -128,7 +152,7 @@ export function plantConditions(state: CampaignState, player: Player): Simulatio
   for (const building of player.factory.buildings) {
     const setup = policy.machinery[building.id];
     if (!setup || building.type === 'generator') continue;
-    rates[building.id] = setup.wear >= 100 ? 0 : EQUIPMENT[setup.equipment].speed * setup.speed * Math.max(0.25, 1 - setup.heat / 120);
+    rates[building.id] = setup.wear >= 100 ? 0 : machineRate(setup.equipment,setup.speed,setup.heat);
   }
   return {
     brownout, rates, unpowered,
@@ -136,10 +160,9 @@ export function plantConditions(state: CampaignState, player: Player): Simulatio
     finishMinute(simulatedSeconds: number) {
       for (const [id, setup] of Object.entries(policy.machinery)) {
         const load = (workSeconds.get(id) ?? 0) / simulatedSeconds;
-        const gear = EQUIPMENT[setup.equipment];
-        const heat = load * Math.max(0, 0.3 + 0.14 * gear.power + 1.8 * (setup.speed - 1));
-        setup.heat = Math.min(100, Math.max(0, setup.heat + heat - 0.4 - cooling / 20));
-        setup.wear = Math.min(100, setup.wear + load * (0.025 + 0.075 * Math.max(0, setup.speed - 1)) * (1 + setup.heat / 50));
+        const next = machineMinute(setup.equipment,setup.speed,setup.heat,cooling,load);
+        setup.heat = next.heat;
+        setup.wear = Math.min(100,setup.wear+next.wear);
       }
     },
   };

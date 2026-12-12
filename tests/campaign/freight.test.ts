@@ -23,6 +23,25 @@ function prepare() {
 }
 
 describe('physical freight', () => {
+  it('credits empty returns only after landing and only to their actual operator',()=>{
+    const {state,supplier,buyer,act,advance,drone,route}=prepare();
+    drone.trips=50;
+    act(supplier,route);
+    advance(drone.pickupAt!);
+    advance(drone.until);
+    expect(drone.phase).toBe('returning');
+    const awards=()=>state.world!.achievements[supplier.id] ?? [];
+    expect(awards()).not.toContain('Мастер пустого рейса');
+    expect(supplier.contribution?.emptyReturns).toBeUndefined();
+    supplier.contribution!.emptyReturns=9;
+    advance(drone.until);
+    expect(supplier.contribution?.emptyReturns).toBe(10);
+    expect(awards()).toContain('Мастер пустого рейса');
+    expect(buyer.contribution?.emptyReturns).toBeUndefined();
+    advance(state.minute+60);
+    expect(state.events.filter(e=>e.message.includes('10 порожних возвратов'))).toHaveLength(1);
+  });
+
   it('reserves on site before pickup and settles only after unloading', () => {
     const { supplier, act, advance, from, to, drone, route } = prepare();
     act(supplier, route);

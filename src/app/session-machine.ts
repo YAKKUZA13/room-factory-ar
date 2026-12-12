@@ -94,6 +94,7 @@ const TRANSITIONS: Record<SessionState, readonly SessionState[]> = {
     'CAMERA_DENIED',
   ],
   TRACKING_LIMITED: [
+    'FREE_PLACEMENT',
     'BOUND_TRACKING',
     'FREE_UNBOUND',
     'NEEDS_RELOCALIZATION',

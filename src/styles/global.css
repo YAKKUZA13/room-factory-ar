@@ -89,3 +89,38 @@ a{color:var(--teal)}
 .fatal-error pre{white-space:pre-wrap}
 @media(max-height:700px){.start-mark{width:56px;height:56px;margin-bottom:18px}.start-card{padding:10px 0}.logo{font-size:50px}.pitch{margin-top:14px;font-size:19px}.start-footer{margin-top:16px}.start-actions{margin-top:18px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+.surface-row {display:flex;align-items:center;justify-content:space-between;gap:8px;margin:8px 0;font:11px/1.35 var(--font-mono)}
+.surface-row .ctrl-btn {border:1px solid var(--line);font-weight:600}
+.placement-panel {max-height:calc(100dvh - 124px - var(--safe-top) - var(--safe-bottom));overflow:auto}
+.placement-panel .hint {margin:9px 0 0;font-size:12px}
+.screen--ar .control-row button {padding:6px;white-space:normal}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) {background:transparent;align-items:flex-end}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) .sheet-card {max-height:54dvh;padding:14px}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) .sheet-card__icon {display:none}
+@media(max-height:500px) and (orientation:landscape){
+ .screen--sheet,.screen--ar {padding:calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(12px + var(--safe-left))}
+ .screen--sheet .sheet-card {padding:14px;max-height:100%}
+ .screen--sheet:is([data-screen=binding],[data-screen=relocalization]) {justify-content:flex-end}
+ .screen--sheet:is([data-screen=binding],[data-screen=relocalization]) .sheet-card,.placement-panel {width:min(346px,44vw);max-height:100%}
+ .placement-panel {left:auto;right:calc(10px + var(--safe-right));padding:10px;bottom:calc(10px + var(--safe-bottom));max-height:calc(100dvh - 20px - var(--safe-bottom) - var(--safe-top))}
+ .scan-top {left:calc(10px + var(--safe-left));right:50%;top:calc(10px + var(--safe-top))}
+ .mode-badge {top:calc(96px + var(--safe-top))}
+ .screen--sheet .dialog-actions--stack {flex-flow:row wrap}
+ .screen--sheet .sheet-card__icon {display:none}
+}
+/* A camera prompt and the marker must remain readable while a message expires. */
+body:has(.screen:is([data-screen=scanning],[data-screen=binding],[data-screen=relocalization],[data-screen=permission]):not([hidden])) .notifications {visibility:hidden}
+.screen--sheet .status:empty {display:none}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) :is(h2,p,.marker-preview,.status,.dialog-actions) {margin:6px 0}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) h2 {font-size:21px}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) p {font-size:13px;line-height:1.4}
+.screen--sheet:is([data-screen=binding],[data-screen=relocalization]) .status {padding:8px 0}
+.screen--sheet[data-screen=binding] .marker-preview img {width:39px;height:52px}
+@media(max-height:500px) and (orientation:landscape) {
+  .screen--sheet:is([data-screen=binding],[data-screen=relocalization]) .sheet-card {padding:8px 12px}
+  .screen--sheet[data-screen=permission] .sheet-card {width:min(720px,100%);display:grid;grid-template-columns:1fr minmax(190px,32%);gap:0 12px}
+  .screen--sheet[data-screen=permission] .sheet-card > * {grid-column:1;margin:4px 0;font-size:13px;line-height:1.4}
+  .screen--sheet[data-screen=permission] .sheet-card h2 {font-size:22px}
+  .screen--sheet[data-screen=permission] .sheet-card .dialog-actions {grid-area:1/2/6/3;align-content:center;flex-direction:column;justify-content:center}
+}

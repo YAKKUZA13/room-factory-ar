@@ -1,12 +1,13 @@
+import { seasonProgress, REQUIRED_GOALS } from './strategy';
 import { getResearch, neighbors, PROJECTS, RESEARCH, TRANSPORT, type ResearchId, type Sector } from './content';
 import { canWithdrawCargo } from './factory-sites';
 import { frontDeploymentSources } from './front';
-import { cargoSize, factoryId, hubId, operationWarehouse, warehouseLoad, type CampaignState,
+import { cargoSize, CYCLE_MINUTES, factoryId, hubId, operationWarehouse, warehouseLoad, type CampaignState,
   type Good, type Inventory, type Player, type Role, type Warehouse } from './model';
 import { municipalOffer } from './municipal';
 import { hasProject, installedProjectModules, projectWarehouse } from './projects';
 import { factoryStore, resumeSoloFactory, runSoloCommand as command } from './solo-factories';
-import { hasRoom, planTransportLeg, routeInRange } from './transport';
+import { freightPlan, hasRoom, planTransportLeg, routeInRange } from './transport';
 import { hasMaterials } from './world-model';
 import { isRecipe, recipeInputs, RECIPES } from '../core/recipes';
 import type { Building, FactoryCommand, RawResource, RecipeId } from '../core/types';
@@ -36,7 +37,8 @@ function ship(state: CampaignState, operator: Player, from: Warehouse, to: Wareh
   if (!volume || from.id === to.id || !hasRoom(to, cargo)) return false;
   const fleet = state.drones.filter(drone => drone.faction === operator.faction && TRANSPORT[drone.vehicle ?? 'cargo'][1] >= volume);
   const ready = fleet.filter(drone => drone.phase === 'idle' && !drone.route);
-  const vehicle = ready.find(drone => routeInRange(state, drone, from, to));
+  const order = contract ? state.contracts.find(entry => entry.id === contract) : undefined;
+  const vehicle = ready.find(drone => !freightPlan(state, drone, from, to, cargo, operator.id, order).reason);
   if (vehicle) {
     return command(state, operator, { type: 'route', drone: vehicle.id, from: from.id, to: to.id, cargo,
       repeat: false, contract, batteryBelow: null });
@@ -47,7 +49,8 @@ function ship(state: CampaignState, operator: Player, from: Warehouse, to: Wareh
   const bases = world.sectors.filter(sector => sector.owner === operator.faction && (sector.kind === 'logistic' || sector.kind === 'base'
     || hasProject(state, operator.faction, 'hub')));
   for (const transport of ready.reverse()) {
-    const home = store(state, transport.home)!;
+    const home = store(state, transport.home);
+    if (!home) continue;
     for (const sector of bases) {
       if (sector.id === home.sector) continue;
       const current = state.warehouses.find(warehouse => warehouse.faction === operator.faction && warehouse.sector === sector.id);
@@ -65,7 +68,14 @@ function ship(state: CampaignState, operator: Player, from: Warehouse, to: Wareh
 }
 
 function onWay(state: CampaignState, destination: Warehouse, good: Good): number {
-  return state.drones.reduce((total, drone) => total + (drone.route?.to === destination.id ? drone.route.cargo[good] ?? 0 : 0), 0);
+  return state.drones.reduce((total, drone) => {
+    if (drone.faction !== destination.faction || drone.recalled) return total;
+    if (drone.inboundTo === destination.id) return total + (drone.cargo[good] ?? 0);
+    if (drone.route?.to !== destination.id) return total;
+    const cargo = drone.phase === 'pickup' || drone.phase === 'idle'
+      ? store(state, drone.route.from)?.reservations?.[drone.id] : drone.cargo;
+    return total + (cargo?.[good] ?? 0);
+  }, 0);
 }
 
 function setWork(state: CampaignState, player: Player, active: Building | undefined): void {
@@ -122,6 +132,28 @@ function planIndustry(state: CampaignState, engineer: Player, allies: readonly P
   const technologies = world.technologies[engineer.faction];
   const controlled = world.sectors.filter(sector => sector.owner === engineer.faction);
   const readyVessels = state.drones.filter(drone => drone.faction === engineer.faction);
+  // The destination owns the delivered part of its bill. A nested job can
+  // withdraw only surplus, even when its recipe uses the exact same good.
+  const hubDemand: Inventory = {};
+  const wait = (reason: string) => {
+    if (tracking && engineer.rivalPlan) engineer.rivalPlan.reason = reason;
+  };
+  const stagnant = () => tracking && !!engineer.rivalPlan && state.minute - engineer.rivalPlan.since >= CYCLE_MINUTES;
+  let tracking = false;
+  function checkpoint(goal: string, destination: Warehouse, goods: Inventory) {
+    // A sub-research may also request parts on this turn. Do not let it
+    // restart the strategic objective's stall clock.
+    if (tracking) return;
+    tracking = true;
+    const deficit = (Object.entries(goods) as [Good, number][]).reduce((sum, [item, amount]) =>
+      sum + Math.max(0, amount - (destination.stock[item] ?? 0)), 0);
+    const plan = engineer.rivalPlan;
+    if (!plan || plan.goal !== goal || deficit < plan.deficit) {
+      engineer.rivalPlan = { goal, deficit, since: state.minute };
+    } else {
+      delete plan.reason;
+    }
+  }
   const miningNeeds = new Set<Good>();
 
   function supply(destination: Warehouse, goods: Inventory, visited: ReadonlySet<string>): boolean {
@@ -137,6 +169,7 @@ function planIndustry(state: CampaignState, engineer: Player, allies: readonly P
       if (loaded > 0) manifest[item] = loaded;
       remaining -= loaded;
     }
+    if (cargoSize(manifest)) wait('fleet');
     if (ship(state, engineer, own, destination, manifest)) {
       setWork(state, engineer, undefined);
       return true;
@@ -155,25 +188,45 @@ function planIndustry(state: CampaignState, engineer: Player, allies: readonly P
       if (!technologies.some(entry => entry === required)) return research(required as ResearchId, next);
     }
     if (hasMaterials(hub.stock, spec.inputs)) {
-      return command(state, engineer, { type: 'world', command: { action: 'research', technology } });
+      const started = command(state, engineer, { type: 'world', command: { action: 'research', technology } });
+      if (started && engineer.rivalPlan?.goal === technology) delete engineer.rivalPlan;
+      return started;
     }
+    checkpoint(technology, hub, spec.inputs);
+    for (const [item, count] of Object.entries(spec.inputs) as [Good, number][])
+      hubDemand[item] = Math.max(hubDemand[item] ?? 0, count);
     return supply(hub, spec.inputs, next);
   }
 
   function obtain(item: Good, count: number, visited: ReadonlySet<string>, excludedSource?: string): boolean {
     const goal = `produce:${item}`;
     if (visited.has(goal)) return false;
-    const missing = Math.min(12, count - (own.stock[item] ?? 0) - onWay(state, own, item));
-    if (missing <= 0) return false;
+    const incoming = onWay(state, own, item);
+    const missing = Math.min(12, count - (own.stock[item] ?? 0) - incoming);
+    if (missing <= 0) {
+      if (incoming) wait('transit:' + item);
+      return false;
+    }
+    const completed = engineer.factory.buildings.find(machine => machine.level === experimentalFloor && machine.output?.includes(item));
+    if (completed && warehouseLoad(own) < own.capacity) {
+      return command(state, engineer, { type: 'world', command: { action: 'extract-cargo', building: completed.id, slot: 'output', item } });
+    }
+    wait('material:' + item);
     if (rawAtWorkshop.some(raw => raw === item)) return manufacture(state, engineer, item);
     const mineSites = controlled.filter(sector => sector.material === item && sector.kind === 'mine');
+    // Keep a small working stock of mined inputs to avoid one flight per
+    // component. Leave room for intermediate products and incoming freight.
+    const room = own.capacity - warehouseLoad(own);
+    const batch = Math.min(room, mineSites.length && room > own.capacity / 2 ? Math.max(missing, 8) : missing);
+    if (batch <= 0) wait('warehouse');
     const mineSupply = mineSites.flatMap(sector => {
       const field = store(state, operationWarehouse(engineer.faction, sector.id));
       return field ? [field] : [];
     });
     for (const source of [hub, ...allies.filter(ally => ally.id !== engineer.id).map(ally => factoryStore(state, ally)), ...mineSupply]) {
       if (source.id === excludedSource) continue;
-      const available = Math.min(source.stock[item] ?? 0, missing, 32);
+      const committed = source === hub ? hubDemand[item] ?? 0 : 0;
+      const available = Math.min(Math.max(0, (source.stock[item] ?? 0) - committed), batch, 32);
       if (!available) continue;
       const owner = allies.find(ally => factoryId(ally.id) === source.id) ?? engineer;
       if (ship(state, owner, source, own, { [item]: available })) return true;
@@ -183,29 +236,53 @@ function planIndustry(state: CampaignState, engineer: Player, allies: readonly P
         const field = store(state, operationWarehouse(engineer.faction, sector.id));
         if (!field && command(state, engineer, { type: 'world', command: { action: 'fortify', sector: sector.id } })) return true;
         const quota = world.operations.find(operation => operation.faction === engineer.faction && operation.sector === sector.id)?.strength ?? 0;
-        const quantity = field ? Math.min(missing, quota, 32, field.capacity - warehouseLoad(field)) : 0;
+        const quantity = field ? Math.min(batch - (field.stock[item] ?? 0), quota, 32, field.capacity - warehouseLoad(field)) : 0;
         if (quantity > 0 && command(state, engineer, { type: 'world', command: { action: 'mine', sector: sector.id, quantity } })) return true;
       }
     }
     if (!isRecipe(item) || RECIPES[item].output !== item) {
-      if (world.sectors.some(sector => sector.kind === 'mine' && sector.material === item) && !mineSites.length) miningNeeds.add(item);
+      if (world.sectors.some(sector => sector.kind === 'mine' && sector.material === item) && !mineSites.length) {
+        miningNeeds.add(item);
+        wait('mine:' + item);
+      } else if (mineSites.length) wait('quota-or-transport:' + item);
       return false;
     }
     const opticalSupply = (own.stock.rare ?? 0) + (hub.stock.rare ?? 0) + (own.stock.processor ?? 0) + onWay(state, own, 'rare');
-    const recipeId: RecipeId = item === 'drone' ? 'drone-field' : item === 'radio' ? 'radio-analog'
+    let recipeId: RecipeId = item === 'drone' ? 'drone-field' : item === 'radio' ? 'radio-analog'
+      : item === 'server' && technologies.includes('distributed-control') ? 'server-modular'
+      : item === 'powercell' && technologies.includes('composites') && technologies.includes('storage') ? 'powercell-solid'
+      : item === 'satellite' && technologies.includes('orbital-nav') ? 'satellite-cubesat'
       : item === 'sensor' && technologies.includes('computing') && opticalSupply > 0 ? 'sensor-optical'
       : item === 'steel' && technologies.includes('grid') ? 'steel-electric' : item;
+    if (stagnant()) {
+      // Reconsider the recipe when a full strategic cycle did not reduce
+      // the deficit. Only switch to a researched path with a viable source.
+      const unlocked = (id: RecipeId) => !RECIPES[id].research || technologies.some(t => t === RECIPES[id].research);
+      const available = (input: Good) => (own.stock[input] ?? 0) + onWay(state, own, input)
+        + Math.max(0, (hub.stock[input] ?? 0) - (hubDemand[input] ?? 0)) > 0
+        || controlled.some(sector => sector.material === input);
+      if (item === 'server' && !available('rare') && available('lithium')) recipeId = 'server';
+      if (item === 'powercell' && !available('bauxite') && unlocked('powercell')) recipeId = 'powercell';
+      if (item === 'sensor' && !available('bauxite') && available('rare') && unlocked('sensor-optical')
+        && technologies.includes('computing')) recipeId = 'sensor-optical';
+      if (item === 'gears' && !available('crude') && unlocked('gears-cast')) recipeId = 'gears-cast';
+    }
     const recipe = RECIPES[recipeId];
     if (recipe.research && Object.hasOwn(RESEARCH, recipe.research) && !technologies.some(entry => entry === recipe.research)) {
       return research(recipe.research as ResearchId, new Set(visited).add(goal));
     }
     const active = engineer.factory.buildings.find(building => building.level === experimentalFloor && building.recipe === recipeId);
+    const path = new Set(visited).add(goal);
     for (const [input, amount] of recipeInputs(recipe)) {
-      const present = (own.stock[input] ?? 0) + (active?.buffer.filter(good => good === input).length ?? 0);
-      if (present < amount * missing && obtain(input, amount * missing, new Set(visited).add(goal))) return true;
+      const buffered = active?.buffer.filter(good => good === input).length ?? 0;
+      const present = (own.stock[input] ?? 0) + buffered;
+      if (present < amount * missing && obtain(input, amount * missing - buffered, path)) return true;
       if (present < amount) return false;
     }
-    return manufacture(state, engineer, item, recipeId);
+    wait('produce:' + recipeId);
+    const started = manufacture(state, engineer, item, recipeId);
+    if (!started) wait(!world.treasury[engineer.faction] && engineer.factory.credits < 100 ? 'treasury' : 'workshop');
+    return started;
   }
 
   function forces(sector: Sector, friendly: boolean): number {
@@ -236,23 +313,35 @@ function planIndustry(state: CampaignState, engineer: Player, allies: readonly P
   if (threatened && reinforce(threatened, Math.min(8, forces(threatened, false) - forces(threatened, true) + 1))) return true;
 
   const center = world.sectors.find(sector => sector.q === 0 && sector.r === 0)!;
-  const strategic = world.sectors.filter(sector => sector.kind === 'strategic' || sector === center);
-  const heldObjectives = strategic.filter(sector => sector.owner === engineer.faction && sector.held >= 2).length;
-  if (heldObjectives >= 3 && !hasProject(state, engineer.faction, 'elevator')) {
+  const progress = seasonProgress(state,engineer.faction);
+  const strategic = progress.goals.map(goal => goal.sector);
+  if (progress.held >= REQUIRED_GOALS && !progress.elevator) {
     const [, prerequisite, modules] = PROJECTS.elevator;
     if (!technologies.includes(prerequisite)) {
       if (research(prerequisite, new Set())) return true;
     } else {
       const site = projectWarehouse(state, engineer.faction, 'elevator');
       if (!site) {
-        return command(state, engineer, { type: 'world', command: { action: 'project-site', project: 'elevator', sector: hub.sector } });
+        checkpoint('site', hub, {});
+        const candidates = [hub.sector, ...controlled.map(sector => sector.id)];
+        for (const sector of new Set(candidates)) {
+          if (command(state, engineer, { type: 'world', command: { action: 'project-site', project: 'elevator', sector } })) {
+            delete engineer.rivalPlan;
+            return true;
+          }
+        }
+        wait('site');
+        return false;
       }
       const installed = installedProjectModules(state, engineer.faction, 'elevator');
       const module = modules.findIndex((_, index) => !installed.includes(index));
       const bill = modules[module]!;
       if (hasMaterials(site.stock, bill)) {
-        return command(state, engineer, { type: 'world', command: { action: 'project', project: 'elevator', module } });
+        const installedNow = command(state, engineer, { type: 'world', command: { action: 'project', project: 'elevator', module } });
+        if (installedNow) delete engineer.rivalPlan;
+        return installedNow;
       }
+      checkpoint('elevator:' + module, site, bill);
       if (supply(site, bill, new Set())) return true;
     }
   }
@@ -281,15 +370,18 @@ export function runSoloRivalTurn(state: CampaignState): void {
   for (const ally of allies) resumeSoloFactory(state, ally);
   const engineer = allies.find(player => player.id === rivalWorkshop);
   if (!engineer) return;
-  if (engineer.factory.credits < 100 && state.world.treasury[engineer.faction] >= 240) {
-    command(state, engineer, { type: 'world', command: { action: 'funding', quantity: 240 } });
+  for (const ally of allies) {
+    const treasury = state.world.treasury[ally.faction];
+    if (ally.factory.credits < 100 && treasury > 0) {
+      command(state, ally, { type: 'world', command: { action: 'funding', quantity: Math.min(240, treasury) } });
+    }
   }
   if (planIndustry(state, engineer, allies)) return;
   setWork(state, engineer, undefined);
   for (const player of allies.filter(ally => ally.id !== engineer.id)) {
     const offer = municipalOffer(state, player);
     if (offer.active && !offer.claimed && offer.supply >= offer.quantity && offer.remaining >= offer.cost) {
-      command(state, player, { type: 'world', command: { action: 'municipal-order' } });
+      command(state, player, { type: 'world', command: { action: 'municipal-order', season: offer.season, cycle: offer.cycle } });
     }
     const order = state.contracts.find(entry => entry.municipal?.cycle === offer.cycle && entry.supplier === player.id
       && entry.accepted < entry.quantity && entry.deadline > state.minute);

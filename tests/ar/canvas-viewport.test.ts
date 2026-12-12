@@ -23,5 +23,8 @@ describe('AR canvas viewport', () => {
     expect(canvas.style.setProperty).toHaveBeenCalledWith('width','844px','important');
     expect(listeners.has('resize')).toBe(true);
     release();expect(disconnect).toHaveBeenCalledOnce();expect(remove).toHaveBeenCalledOnce();
+    const low = bindCanvasViewport(canvas as unknown as HTMLCanvasElement, true);
+    expect([canvas.width,canvas.height]).toEqual([844,390]);
+    low();expect(disconnect).toHaveBeenCalledTimes(2);
   });
 });

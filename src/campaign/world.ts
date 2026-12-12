@@ -1,8 +1,11 @@
-import { startFlight } from './flight';
+import { changeRoster, relocate } from './interseason';
+import { TERRITORY_INCOME, TRIAL_MINUTES, seasonWinner } from './strategy';
+import { vehicleLabel } from './vehicle-labels';
+import { reverseLoadedLeg, startFlight } from './flight';
 import { transferCapturedSites } from './capture';
-import { makeSeasonReport, recordContribution } from './contribution';
-import { isCampaignProduct, cargoSize, factoryId, hubId, fieldId, operationWarehouse, warehouseLoad, FACTIONS, FACTION_NAMES, FACTION_PLAYER_LIMIT, type CampaignState, type Drone, type Faction, type Player } from './model';
-import { ensureParkDepots, newFactoryWarehouse, nextFactorySite } from './factory-sites';
+import { makeSeasonReport, recordContribution, recordWork } from './contribution';
+import { isCampaignProduct, cargoSize, factoryId, hubId, fieldId, operationWarehouse, warehouseLoad, FACTIONS, FACTION_NAMES, type CampaignState, type Drone, type Faction, type Player } from './model';
+import { ensureParkDepots } from './factory-sites';
 import { releaseRouteReservations } from './reservations';
 import { EQUIPMENT, PROJECTS, TRANSPORT, capital, getResearch, neighbors, type ProjectId, type Sector, type TransportId } from './content';
 import { canSupplyProjectSector, planTransportLeg } from './transport';
@@ -11,7 +14,7 @@ import { check, closeInactiveParkOrders, operationalMarket, publish, recordWorld
 import { equipmentFits, footprintFits } from './plant';
 import { hasProject, installedProjectModules, projectWarehouse } from './projects';
 import { deployUnits, recoverUnits, resolveFrontCycle, updateFrontMinute } from './front';
-import { claimRecoveredCargo, equipmentPurchasePrice, makePlayer, recoverCargo, recoverEquipment } from './factory';
+import { claimRecoveredCargo, equipmentPurchasePrice, recoverCargo, recoverEquipment } from './factory';
 import { RECIPES, recipeInputs, recipeOf } from '../core/recipes';
 
 export function assembleVehicle(state: CampaignState, faction: Faction, vehicle: TransportId, home: string): Drone {
@@ -36,21 +39,14 @@ function extractionQuota(sector: Sector): number {
   return sector.kind === 'mine' ? Math.min(96, 24 + sector.held * 12) : 0;
 }
 
-function assignStarterPlant(state: CampaignState, member: Player, faction: Faction): void {
-  const location = nextFactorySite(state, faction);
-  check(location, 'Во фракции нет свободных промышленных участков.');
-  const starter = makePlayer(member.id, member.name, faction, member.role, member.starterBlueprint ?? 'incomplete');
-  Object.assign(member, starter, { revision: member.revision + 1, policy: undefined, lastActiveMinute: 0, contribution: undefined });
-  state.warehouses = state.warehouses.filter(store => store.id !== factoryId(member.id));
-  state.warehouses.push(newFactoryWarehouse(member, location, true));
-}
-
-function nextSeason(state: CampaignState, player: Player, weeks: number): void {
-  check(state.host === player.id && state.ended, 'Следующий сезон запускает организатор после завершения кампании.');
+function nextSeason(state: CampaignState, weeks: number): void {
+  check(state.ended, 'Дождитесь завершения сезона.');
   const previous = state.world!;
   const world = createWorld();
   world.archive = [...previous.archive, { season: previous.season, winner: state.winner, duration: state.minute,
-    report: previous.report ?? makeSeasonReport(state.players) }];
+    report: previous.report ?? makeSeasonReport(state.players),
+    profiles: Object.fromEntries(state.players.map(member => [member.id, { faction: member.faction,
+      awards: [...((previous.season === 1 ? previous.achievements : previous.seasonAwards)?.[member.id] ?? [])] }])) }];
   world.season = previous.season + 1;
   world.duration = weeks * 7 * 24 * 60;
   world.achievements = previous.achievements;
@@ -73,7 +69,7 @@ function nextSeason(state: CampaignState, player: Player, weeks: number): void {
   state.warehouses = FACTIONS.map(faction => ({ id: hubId(faction), label: 'Сборочный хаб', faction,
     sector: capital(state, faction)!.id, capacity: 2048, stock: { lithium: 12 } }));
   startMaterials(state);
-  for (const member of state.players) assignStarterPlant(state, member, member.faction);
+  relocate(state, state.players.map(member => ({ member, faction: member.faction })));
   for (const faction of FACTIONS) {
     assembleVehicle(state, faction, 'cargo', hubId(faction));
     assembleVehicle(state, faction, 'cargo', hubId(faction));
@@ -85,15 +81,12 @@ export function applyWorldCommand(state: CampaignState, player: Player, command:
   const world = state.world;
   check(world, 'В этом сезоне действует базовый набор правил.');
   if (command.action === 'next') {
-    nextSeason(state, player, command.weeks);
+    nextSeason(state, command.weeks);
     return;
   }
-  if (command.action === 'switch-faction') {
-    check(world.season > 1 && state.startedAt === null && !state.ended, 'Сторону можно сменить в лобби нового сезона.');
-    check(command.faction !== player.faction, 'Вы уже состоите в этой фракции.');
-    check(state.players.filter(member => member.faction === command.faction).length < FACTION_PLAYER_LIMIT, 'Во фракции заняты все места.');
-    assignStarterPlant(state, player, command.faction);
-    return;
+  if (command.action === 'switch-faction' || command.action === 'offer-swap'
+    || command.action === 'accept-swap' || command.action === 'cancel-swap') {
+    return changeRoster(state, player, command);
   }
   check(!state.ended, 'Кампания завершена.');
   const hub = warehouseFor(state, hubId(player.faction));
@@ -231,7 +224,7 @@ export function applyWorldCommand(state: CampaignState, player: Player, command:
       check(research.requires.every(need => unlocked.some(id => id === need)) && hasMaterials(hub.stock, research.inputs),
         'Нужны предшествующие технологии и образцы в исследовательском центре хаба.');
       transferMaterials(hub.stock, research.inputs, -1);
-      world.trials.push({ faction, technology: command.technology, completion: state.minute + 30 });
+      world.trials.push({ faction, technology: command.technology, completion: state.minute + TRIAL_MINUTES });
       publish(state, `Начались испытания: ${research.name}.`, faction);
       return;
     }
@@ -267,6 +260,7 @@ export function applyWorldCommand(state: CampaignState, player: Player, command:
       site.projectModules = [...installed, command.module];
       world.projects[faction][command.project] = site.projectModules;
       recordContribution(player, state.minute + 1, 'modules', 1);
+      recordWork(player, { minute:state.minute, kind:'module', project:command.project, module:command.module });
       publish(state, `${name}: установлен модуль ${command.module + 1}/${modules.length}.`, faction);
       if (site.projectModules.length === modules.length) completeProject(state, player, command.project);
       return;
@@ -311,7 +305,7 @@ export function applyWorldCommand(state: CampaignState, player: Player, command:
     case 'rebase': {
       const vehicle = state.drones.find(asset => asset.id === command.vehicle && asset.faction === faction);
       const destination = state.warehouses.find(store => store.id === command.to && store.faction === faction);
-      check(vehicle?.phase === 'idle' && destination && destination.id !== vehicle.home, 'Выберите свободный борт и другой склад.');
+      check(vehicle?.phase === 'idle' && !vehicle.route && destination && destination.id !== vehicle.home, 'Выберите свободный борт и другой склад.');
       const current = warehouseFor(state, vehicle.home);
       const to = world.sectors[destination.sector]!;
       const profile = TRANSPORT[vehicle.vehicle ?? 'cargo'];
@@ -323,21 +317,27 @@ export function applyWorldCommand(state: CampaignState, player: Player, command:
       vehicle.route = null;
       vehicle.pendingHome = destination.id;
       vehicle.phase = 'repositioning';
+      delete vehicle.lastUnload;
       startFlight(vehicle, state.minute, current, [destination, leg.minutes, leg.waypoints]);
       return;
     }
     case 'recall': {
       const drone = state.drones.find(asset => asset.id === command.vehicle && asset.faction === faction);
-      check(drone?.route && drone.phase === 'blocked', 'Разгрузка ещё не заблокирована.');
+      check(drone?.route && (drone.phase === 'blocked' || drone.phase === 'outbound') && !drone.recalled,
+        'Отозвать можно груз в пути или при ожидании разгрузки.');
       const from = warehouseFor(state, drone.route.to);
       const to = warehouseFor(state, drone.route.from);
+      check(to.faction === faction, 'Склад отправления потерян. Выберите доступный склад.');
       const leg = planTransportLeg(state, drone, from, to);
       check(leg.connected, 'Путь к складу отправления перекрыт. Выберите доступный склад.');
       releaseRouteReservations(state, drone);
-      drone.route = { ...drone.route, to: drone.route.from, repeat: false, contract: null, backhaul: undefined };
-      drone.phase = 'outbound';
-      drone.recalled = true;
-      startFlight(drone, state.minute, from, [to, leg.minutes, leg.waypoints]);
+      if (drone.route.contract) drone.returningOrder = drone.route.contract;
+      drone.route = null;
+      drone.inboundTo = to.id;
+      if (drone.phase === 'blocked' || !reverseLoadedLeg(drone, state.minute))
+        startFlight(drone, state.minute, from, [to, Math.max(1, leg.minutes), leg.waypoints]);
+      drone.phase = 'returning';
+      publish(state, `${vehicleLabel(drone)} · груз отозван, возврат на склад «${to.label}» без оплаты заказа.`, faction);
       return;
     }
     default: return;
@@ -383,11 +383,10 @@ export function resolveWorldCycle(state: CampaignState): void {
   closeInactiveParkOrders(state);
   state.owner = center.owner;
   state.streak = center.held;
-  const contenders: { faction: Faction; strategic: number }[] = [];
   for (const faction of FACTIONS) {
     const deposits = world.sectors.filter(sector => sector.owner === faction && sector.material === 'lithium').length;
     state.quota[faction] = 24 * deposits;
-    world.treasury[faction] += world.sectors.filter(sector => sector.owner === faction).length * 32;
+    world.treasury[faction] += world.sectors.filter(sector => sector.owner === faction).length * TERRITORY_INCOME;
     const plants = state.players.filter(player => player.faction === faction).sort((a, b) =>
       (b.produced.controller ?? 0) - (a.produced.controller ?? 0));
     const leader = plants[0];
@@ -397,15 +396,12 @@ export function resolveWorldCycle(state: CampaignState): void {
       recordAchievement(state, leader.id, 'Отец отечественной микроэлектроники');
       publish(state, `${leader.name} объявлен системно значимым предприятием. На его столе выпускают ${Math.round(100 * (leader.produced.controller ?? 0) / total)}% контроллеров фракции.`, faction);
     }
-    const strategic = world.sectors.filter(sector => sector.owner === faction && sector.held >= 2 && (sector.kind === 'strategic' || sector === center)).length;
-    if (strategic >= 3 && hasProject(state, faction, 'elevator')) contenders.push({ faction, strategic });
   }
-  contenders.sort((a, b) => b.strategic - a.strategic);
-  const winner = contenders[0];
-  if (winner && winner.strategic > (contenders[1]?.strategic ?? 0)) {
-    state.winner = winner.faction;
+  const winner = seasonWinner(state);
+  if (winner) {
+    state.winner = winner;
     state.ended = true;
-    publish(state, `${FACTION_NAMES[winner.faction]} удержал стратегические объекты и ввёл космический лифт в строй.`);
+    publish(state, `${FACTION_NAMES[winner]} удержал стратегические объекты и ввёл космический лифт в строй.`);
   }
 }
 

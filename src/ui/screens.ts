@@ -123,9 +123,10 @@ const TEMPLATE = `
     <p>${uiStrings.permissionText}</p>
     <ul class="bullet-list">
       <li>${uiStrings.permissionBullet1}</li>
-      <li>${uiStrings.permissionBullet2}</li>
+      <li id="ar-storage-note">${uiStrings.permissionBullet2}</li>
       <li>${uiStrings.permissionBullet3}</li>
     </ul>
+    <p>Наведите камеру на ровный стол. Для возврата к тому же месту <a id="permission-print" target="_blank" rel="noopener noreferrer">распечатайте карточку</a> 12 × 16 см при 100% и закрепите её рядом.</p>
     <div id="permission-status" class="status" role="status"></div>
     <div class="dialog-actions dialog-actions--stack">
       <button id="btn-permission-allow" class="btn btn--primary">${uiStrings.permissionAllow}</button>
@@ -137,7 +138,7 @@ const TEMPLATE = `
 
 <section class="screen screen--ar" data-screen="scanning" hidden>
   <div class="scan-top">
-    <div id="scan-hint" class="scan-hint">${uiStrings.scanningHint}</div>
+    <div id="scan-hint" class="scan-hint" role="status">${uiStrings.scanningHint}</div>
     <div class="scan-reticle" aria-hidden="true"></div>
   </div>
   <div class="placement-panel">
@@ -146,6 +147,10 @@ const TEMPLATE = `
       <button id="scan-height-up" class="ctrl-btn" aria-label="${uiStrings.heightUp}">+ ${uiStrings.heightUp}</button>
       <button id="scan-rotate-left" class="ctrl-btn" aria-label="${uiStrings.rotateLeft}">⟲</button>
       <button id="scan-rotate-right" class="ctrl-btn" aria-label="${uiStrings.rotateRight}">⟳</button>
+    </div>
+    <div class="surface-row">
+      <button id="scan-surface" class="ctrl-btn">Навести заново</button>
+      <span id="scan-size"></span>
     </div>
     <label class="range-row" for="scan-scale">
       <span>${uiStrings.scale}</span>
@@ -156,7 +161,7 @@ const TEMPLATE = `
       <button id="scan-place" class="btn btn--primary" data-testid="scan-place">${uiStrings.placeFactory}</button>
       <button id="scan-3d" class="btn btn--ghost">${uiStrings.start3d}</button>
     </div>
-    <p class="hint">${uiStrings.heightAdjustable}</p>
+    <p class="hint">Перетащите контур по столу. Проверьте высоту и подтвердите место.</p>
   </div>
 </section>
 
@@ -164,11 +169,6 @@ const TEMPLATE = `
   <div class="sheet-card">
     <h2>${uiStrings.bindingTitle}</h2>
     <p>${uiStrings.bindingIntro}</p>
-    <ol class="steps">
-      <li>${uiStrings.bindingStep1}</li>
-      <li>${uiStrings.bindingStep2}</li>
-      <li>${uiStrings.bindingStep3}</li>
-    </ol>
     <div class="marker-preview">
       <img id="binding-marker-image" alt="Карточка ROOM FACTORY AR" loading="lazy" />
       <span>${uiStrings.markerInfo}</span>
@@ -247,7 +247,7 @@ const TEMPLATE = `
       <button id="btn-menu" class="icon-btn" data-testid="btn-menu" aria-label="${uiStrings.menuAria}" title="${uiStrings.menuAria}">☰</button>
     </div>
     <div id="energy-warning" class="energy-warning" hidden>${uiStrings.energyWarning}</div>
-    <div id="tracking-badge" class="tracking-badge" hidden></div>
+    <div id="tracking-badge" role="status" class="tracking-badge" hidden></div>
   </header>
 
   <div id="tutorial" class="tutorial" hidden>
@@ -574,6 +574,7 @@ export class Screens {
       this.bindingMarkerImage.hidden = true;
     };
     this.aboutPrintLink.href = `${base}marker/room-factory-marker-print.html`;
+    el<HTMLAnchorElement>('permission-print').href = this.aboutPrintLink.href;
 
     this.productionOverview.addEventListener('click', () => this.setProductionView(false));
     this.productionChain.addEventListener('click', () => this.setProductionView(true));
@@ -673,6 +674,7 @@ export class Screens {
 
   setScanScaleEnabled(enabled: boolean): void {
     this.scanScale.disabled = !enabled;
+    this.scanScale.parentElement!.hidden = !enabled;
   }
 
   setError(title: string, message: string): void {

@@ -1,21 +1,25 @@
+import { vehicleLabel } from './vehicle-labels';
+import { factionNeeds } from './factory-flow';
+import { factionCapacity } from './lobby';
 import { applyCommand } from '../core/commands';
 import { ITEM_LABELS, RECIPES, recipeOf } from '../core/recipes';
 import {
-  ASSEMBLY, CAMPAIGN_MINUTES, CARGO_CAPACITY, CYCLE_MINUTES, FACTIONS, FACTION_NAMES, FACTION_PLAYER_LIMIT,
+  ASSEMBLY, CAMPAIGN_MINUTES, CARGO_CAPACITY, CYCLE_MINUTES, FACTIONS, FACTION_NAMES,
   MODULES, SUPPLY, SUPPLY_LIMIT, cargoSize, factoryId, fieldId, hubId, isCampaignProduct, warehouseLoad,
   type CampaignCommand, type CampaignState, type CampaignView, type Contract, type Drone,
   type Faction, type Inventory, type Player, type Role, type Warehouse,
 } from './model';
-import { departureBlock, estimateTrip, hasRoom, plannedFlightLeg, routeInRange } from './transport';
+import { freightPlan, hasRoom, plannedFlightLeg, routeInRange } from './transport';
 import { startFlight } from './flight';
-import { makeSeasonReport, personalSeasonReport, recordContribution } from './contribution';
+import { makeSeasonReport, personalSeasonReport, recordContribution, recordWork } from './contribution';
 import { loadReservation, releaseRouteReservations, reserveCargo, reservePickup, usesContractReservation } from './reservations';
-import { municipalFreightBalance } from './municipal';
+import { availableWarehouse } from './dispatch';
 import { claimRecoveredCargo, makePlayer, recoverCargo, recoverEquipment, runFactoryMinute } from './factory';
-import { CARGO_COMPONENTS, TRANSPORT } from './content';
-import { canWithdrawCargo, isFactorySite, newFactoryWarehouse, nextFactorySite, parkIsOpen } from './factory-sites';
+import { CARGO_COMPONENTS, STARTING_RESEARCH, TRANSPORT } from './content';
+import { canWithdrawCargo, isFactorySite, newFactoryWarehouse, nextFactorySite } from './factory-sites';
 import { WorldError, settleContract } from './market';
-import { isNextSeasonCommand } from './governance';
+import { receiveLeg } from './supply-plan';
+import { advanceSupplyPlans, invalidateLaunch, jointDecision, refreshDispatchVotes } from './governance';
 import { equipmentFits, footprintFits } from './plant';
 import { projectWarehouse } from './projects';
 import { applyWorldCommand, assembleVehicle, canExportBuilding, resolveWorldCycle, startMaterials, updateWorldMinute } from './world';
@@ -38,11 +42,6 @@ function ownWarehouse(state: CampaignState, id: string, faction: Faction): Wareh
   requireCondition(store.faction === faction, 'Склад принадлежит другой фракции.');
   requireCondition(availableWarehouse(state, store, faction), 'Склад сейчас недоступен.');
   return store;
-}
-
-function availableWarehouse(state: CampaignState, store: Warehouse, faction: Faction): boolean {
-  return store.faction === faction && (store.park === undefined || parkIsOpen(state, store, faction))
-    && (!store.project || state.world?.sectors[store.sector]?.owner === faction);
 }
 
 function addStock(stock: Inventory, cargo: Inventory): void { transferMaterials(stock, cargo, 1); }
@@ -90,11 +89,12 @@ export function createCampaign(full = true): CampaignState {
 export function joinCampaign(state: CampaignState, id: string, name: string, faction: Faction, role: Role,
   starter: Player['starterBlueprint'] = state.world ? 'incomplete' : 'complete'): Player {
   requireCondition(!state.ended, 'Кампания завершена.');
-  requireCondition(state.players.filter(player => player.faction === faction).length < (state.world ? FACTION_PLAYER_LIMIT : 4), 'Во фракции заняты все места.');
+  requireCondition(state.players.filter(player => player.faction === faction).length < factionCapacity(state), 'Во фракции заняты все места.');
   requireCondition(!state.players.some(player => player.name.toLocaleLowerCase('ru') === name.toLocaleLowerCase('ru')), 'Это имя уже занято.');
   const location = state.world ? nextFactorySite(state, faction) : { sector: faction === 'foundry' ? 0 : 6 };
   requireCondition(location, 'Во фракции нет свободных промышленных участков.');
   const player = makePlayer(id, name, faction, role, starter);
+  invalidateLaunch(state);
   state.players.push(player);
   state.host ??= id;
   state.warehouses.push(newFactoryWarehouse(player, location, Boolean(state.world)));
@@ -103,15 +103,33 @@ export function joinCampaign(state: CampaignState, id: string, name: string, fac
 
 export function campaignView(state: CampaignState, player: Player, minuteMs: number): CampaignView {
   const { players, nextId: _nextId, capturedPlants: _capturedPlants, ...rest } = state;
+  const rival = player.faction === 'foundry' ? 'relay' : 'foundry';
   const world = state.world && {
     ...state.world,
+    swaps: state.world.swaps?.filter(entry => entry.author === player.id || entry.target === player.id),
+    // Preserve public sector control and presence, never publish opposing
+    // budgets, research queues, recipes or project ledgers with the map.
+    treasury: { ...state.world.treasury, [rival]: 0 },
+    technologies: { ...state.world.technologies, [rival]: [...STARTING_RESEARCH] },
+    // Outpost presence is public on the map. Remaining extraction quota is private.
+    operations: state.world.operations.map(op => op.faction === rival ? { ...op, strength: 0 } : op),
+    trials: state.world.trials.filter(trial => trial.faction === player.faction),
+    regionalLines: state.world.regionalLines.filter(line => line.faction === player.faction),
+    projects: { ...state.world.projects, [rival]: {} },
+    projectSites: state.world.projectSites && { ...state.world.projectSites, [rival]: {} },
+    expandedStorage: state.world.expandedStorage && { [player.faction]: state.world.expandedStorage[player.faction] },
+
     orders: state.world.orders.filter(order => order.faction === player.faction),
     trades: state.world.trades.filter(trade => trade.faction === player.faction),
     policies: state.world.policies.filter(policy => policy.player === player.id),
     loans: state.world.loans.filter(loan => loan.player === player.id),
+    seasonAwards: state.world.seasonAwards && { [player.id]: state.world.seasonAwards[player.id] ?? [] },
     achievements: Object.fromEntries(Object.entries(state.world.achievements).filter(([id]) => id === player.id)),
-    report: personalSeasonReport(state.world.report, player.id),
-    archive: state.world.archive.map(entry => ({ ...entry, report: personalSeasonReport(entry.report, player.id) })),
+    report: personalSeasonReport(state.world.report ?? (state.ended ? makeSeasonReport(players) : undefined), player.id),
+    archive: state.world.archive.map(entry => {
+      const profile = entry.profiles?.[player.id];
+      return { ...entry, profiles: profile && { [player.id]: profile }, report: personalSeasonReport(entry.report, player.id) };
+    }),
   };
   const rivalFactories: CampaignView['rivalFactories'] = {};
   const warehouses = state.warehouses.filter(store => {
@@ -121,8 +139,9 @@ export function campaignView(state: CampaignState, player: Player, minuteMs: num
   });
   return {
     ...rest, world, minuteMs, player, rivalFactories,
+    supplyNeeds: factionNeeds(players, warehouses, state, player.faction),
     factionProposals: state.factionProposals?.filter(proposal => proposal.season === world?.season
-      && (proposal.faction === player.faction || isNextSeasonCommand(proposal.command))),
+      && (proposal.faction === player.faction || jointDecision(proposal.command))),
     players: players.map(({ id, name, faction, role }) => ({ id, name, faction, role })),
     warehouses,
     contracts: state.contracts.filter(contract => contract.faction === player.faction),
@@ -130,9 +149,8 @@ export function campaignView(state: CampaignState, player: Player, minuteMs: num
       if (drone.phase !== 'idle' || !drone.route) return drone;
       const { from, to, cargo, batteryBelow, operator } = drone.route;
       const contract = activeContract(state, drone.route.contract);
-      const credits = contract?.municipal ? municipalFreightBalance(contract.municipal)
-        : state.players.find(member => member.id === (contract?.requestedSupplier || contract?.project ? contract.buyer : operator))?.factory.credits ?? 0;
-      return { ...drone, waitingFor: departureBlock(state, drone, warehouse(state, from), warehouse(state, to), cargo, credits, batteryBelow) };
+      const plan = freightPlan(state, drone, warehouse(state, from), warehouse(state, to), cargo, operator, contract, batteryBelow);
+      return { ...drone, waitingFor: plan.reason };
     }),
     purchases: state.purchases.filter(purchase => state.warehouses.find(store => store.id === purchase.to)?.faction === player.faction),
     events: state.events.filter(event => !event.faction || event.faction === player.faction),
@@ -152,39 +170,47 @@ function takeOff(state: CampaignState, drone: Drone): void {
   const contract = activeContract(state, route.contract);
   const allowedSource = !state.world || canWithdrawCargo(from, route.operator);
   const allowedBackhaul = !state.world || canWithdrawCargo(to, route.operator);
-  if ((route.contract && !contract) || !availableWarehouse(state, from, drone.faction) || !availableWarehouse(state, to, drone.faction) || !allowedSource) {
+  const plan = freightPlan(state, drone, from, to, route.cargo, route.operator, contract, route.batteryBelow);
+  const reason = route.contract && !contract ? 'Заказ закрыт.'
+    : !availableWarehouse(state, from, drone.faction) || !availableWarehouse(state, to, drone.faction) || !allowedSource
+      ? 'Склад больше недоступен.' : plan.late;
+  if (reason || (state.world && state.minute - (route.waitingSince ?? state.minute) >= CYCLE_MINUTES)) {
     releaseRouteReservations(state, drone);
     drone.route = null;
+    log(state, `${vehicleLabel(drone)} · маршрут снят. ${reason ?? 'Истёк цикл ожидания отправки.'}`, drone.faction);
     return;
   }
-  if (state.world && !reservePickup(state, from, drone)) return;
-  if (state.world && route.backhaul && cargoSize(route.backhaul) && allowedBackhaul) reserveCargo(to, drone.id, route.backhaul);
-  const payer = state.players.find(player => player.id === (contract?.requestedSupplier || contract?.project ? contract.buyer : route.operator));
-  const credits = contract?.municipal ? municipalFreightBalance(contract.municipal) : payer?.factory.credits ?? 0;
-  if (!payer || departureBlock(state, drone, from, to, route.cargo, credits, route.batteryBelow)) return;
-  const home = warehouse(state, drone.home);
-  const pickup = plannedFlightLeg(state, drone, home, from);
-  const pickupMinutes = pickup[1];
   if (state.world) {
-    const { fee, fuel } = estimateTrip(state, drone, from, to);
-    if (contract?.municipal) contract.municipal.freightSpent += fee;
-    else payer.factory.credits -= fee;
-    state.world.treasury[drone.faction] += fee;
-    removeStock(home.stock, { fuel });
+    route.waitingSince ??= state.minute;
+    if (!reservePickup(state, from, drone)) return;
+    if (route.backhaul && cargoSize(route.backhaul) && allowedBackhaul) reserveCargo(to, drone.id, route.backhaul);
   }
+  const { account, trip } = plan;
+  if (!account || plan.blocked || plan.wait || (state.world && !plan.room)) return;
+  const home = trip.home!;
+  const pickupMinutes = trip.pickup!.minutes;
+  delete route.waitingSince;
+  if (state.world) {
+    if (contract?.municipal) contract.municipal.freightSpent += trip.fee;
+    else account.factory.credits -= trip.fee;
+    state.world.treasury[drone.faction] += trip.fee;
+    removeStock(home.stock, { fuel: trip.fuel });
+    log(state, `${vehicleLabel(drone)} · рейс${contract ? ' ' + contract.id : ''} · ${plan.payer} оплатил ${trip.fee} кр. · приёмка с минуты ${plan.arrival}.`, drone.faction);
+  }
+  delete drone.lastUnload;
   drone.phase = 'outbound';
-  startFlight(drone, state.minute, home, pickup, plannedFlightLeg(state, drone, from, to));
+  startFlight(drone, state.minute, home, [from, pickupMinutes, trip.pickup!.waypoints], [to, trip.loaded.minutes, trip.loaded.waypoints]);
   if (state.world && pickupMinutes > 0) {
     drone.phase = 'pickup';
     drone.pickupAt = state.minute + pickupMinutes;
-    log(state, `${drone.id} направляется за грузом · ${from.label}.`, drone.faction);
+    log(state, `${vehicleLabel(drone)} направляется за грузом · ${from.label}.`, drone.faction);
   } else {
     if (state.world) drone.cargo = loadReservation(from, drone.id)!;
     else {
       removeStock(from.stock, route.cargo);
       drone.cargo = { ...route.cargo };
     }
-    log(state, `${drone.id} загрузил ${cargoSize(drone.cargo)} ед. · ${from.label} → ${to.label}.`, drone.faction);
+    log(state, `${vehicleLabel(drone)} загрузил ${cargoSize(drone.cargo)} ед. · ${from.label} → ${to.label}.`, drone.faction);
   }
 }
 
@@ -196,7 +222,19 @@ function returnHome(state: CampaignState, drone: Drone, from: Warehouse): void {
   startFlight(drone, state.minute, from, leg);
 }
 
-function advanceDrone(state: CampaignState, drone: Drone): void {
+function recordReceipt(state: CampaignState, drone: Drone, destination: Warehouse): void {
+  if (state.world && isFactorySite(destination)) {
+    const recipient = state.players.find(member => member.faction === drone.faction && factoryId(member.id) === destination.id);
+    if (recipient) {
+      addStock(recipient.received ??= {}, drone.cargo);
+      const receipts = factoryPolicy(recipient).receipts ??= [];
+      receipts.push({ minute: state.minute, vehicle: drone.id, cargo: { ...drone.cargo } });
+      if (receipts.length > 8) receipts.shift();
+    }
+  }
+}
+
+export function advanceDrone(state: CampaignState, drone: Drone): void {
   if (drone.phase === 'idle') {
     takeOff(state, drone);
     return;
@@ -218,7 +256,7 @@ function advanceDrone(state: CampaignState, drone: Drone): void {
     }
     drone.cargo = cargo;
     drone.phase = 'outbound';
-    log(state, `${drone.id} загрузил ${cargoSize(cargo)} ед. · ${from.label}.`, drone.faction);
+    log(state, `${vehicleLabel(drone)} загрузил ${cargoSize(cargo)} ед. · ${from.label}.`, drone.faction);
   }
   if (state.minute < drone.until) return;
   if (drone.phase === 'repositioning') {
@@ -231,24 +269,41 @@ function advanceDrone(state: CampaignState, drone: Drone): void {
     if (destination) drone.home = destination.id;
     drone.flight = undefined;
     drone.phase = 'idle';
-    log(state, `${drone.id} перебазирован · ${warehouse(state, drone.home).label}`, drone.faction);
+    log(state, `${vehicleLabel(drone)} перебазирован · ${warehouse(state, drone.home).label}`, drone.faction);
     return;
   }
   if (drone.phase === 'returning' || drone.phase === 'return-blocked') {
     if (drone.inboundTo) {
       const delivery = warehouse(state, drone.inboundTo);
       if (!availableWarehouse(state, delivery, drone.faction)) {
+        if (drone.home === delivery.id) drone.home = hubId(drone.faction);
         drone.inboundTo = drone.home;
         returnHome(state, drone, delivery);
         return;
       }
       if (!hasRoom(delivery, drone.cargo)) {
-        if (drone.phase !== 'return-blocked') log(state, `${drone.id} ждёт разгрузки обратного груза · ${delivery.label}.`, drone.faction);
+        if (drone.phase !== 'return-blocked') log(state, `${vehicleLabel(drone)} ждёт разгрузки обратного груза · ${delivery.label}.`, drone.faction);
         drone.phase = 'return-blocked';
         return;
       }
       addStock(delivery.stock, drone.cargo);
-      log(state, `${drone.id} доставил обратный груз в «${delivery.label}».`, drone.faction);
+      recordReceipt(state, drone, delivery);
+      const receiptContract = drone.returningOrder ?? drone.lastUnload?.contract;
+      drone.lastUnload = { minute: state.minute, warehouse: delivery.id, cargo: { ...drone.cargo },
+        returning: true, ...(receiptContract ? { contract: receiptContract } : {}) };
+      if (drone.returningOrder) {
+        const order = state.contracts.find(entry => entry.id === drone.returningOrder);
+        if (order && usesContractReservation(order) && delivery.id === factoryId(order.supplier ?? '') && delivery.faction === order.faction
+          && activeContract(state, order.id)) {
+          removeStock(delivery.stock, drone.cargo);
+          addStock(((delivery.reservations ??= {})[order.id] ??= {}), drone.cargo);
+          log(state, `${order.id} · груз снова в резерве на складе поставщика.`, order.faction);
+        } else if (order?.municipal && delivery.id === factoryId(order.supplier ?? '') && delivery.faction === order.faction) {
+          order.municipal.returned = (order.municipal.returned ?? 0) + (drone.cargo[order.good] ?? 0);
+        }
+        delete drone.returningOrder;
+      }
+      log(state, `${vehicleLabel(drone)} доставил обратный груз в «${delivery.label}».`, drone.faction);
       drone.cargo = {};
       drone.inboundTo = undefined;
       if (delivery.id !== drone.home) {
@@ -260,6 +315,18 @@ function advanceDrone(state: CampaignState, drone: Drone): void {
     if (landing && landing !== drone.home && !availableWarehouse(state, warehouse(state, landing), drone.faction)) {
       returnHome(state, drone, warehouse(state, landing));
       return;
+    }
+    if (drone.emptyReturnOperator) {
+      const operator = state.players.find(p=>p.id===drone.emptyReturnOperator && p.faction===drone.faction);
+      if (operator?.contribution && !cargoSize(drone.cargo)) {
+        const record = operator.contribution;
+        record.emptyReturns = (record.emptyReturns ?? 0)+1;
+        if (record.emptyReturns===10) {
+          recordAchievement(state,operator.id,'Мастер пустого рейса');
+          log(state,`Вестник · ${operator.name} · 10 порожних возвратов за сезон. Перевозка воздуха вышла на проектную мощность.`, operator.faction);
+        }
+      }
+      delete drone.emptyReturnOperator;
     }
     drone.trips++;
     drone.flight = undefined;
@@ -284,37 +351,60 @@ function advanceDrone(state: CampaignState, drone: Drone): void {
   const destination = warehouse(state, route.to);
   const order = state.contracts.find(entry => entry.id === route.contract);
   const lostProjectSite = order?.project && projectWarehouse(state, order.faction, order.project)?.id !== destination.id;
-  if (order && usesContractReservation(order) && (order.deadline <= state.minute || lostProjectSite)) {
+  const lostDestination = !availableWarehouse(state, destination, drone.faction);
+  const stalled = state.world && drone.phase === 'blocked' && state.minute - drone.until >= CYCLE_MINUTES && !hasRoom(destination, drone.cargo);
+  if (stalled || lostDestination || order && (!activeContract(state, order.id) || order.supplier && order.supplier !== route.operator)) {
     releaseRouteReservations(state, drone);
     drone.route = null;
     const source = warehouse(state, route.from);
+    if (order) drone.returningOrder = order.id;
     drone.inboundTo = availableWarehouse(state, source, drone.faction) ? source.id : drone.home;
-    log(state, `${lostProjectSite ? 'Стройплощадка заказа недоступна' : 'Срок заказа истёк'} · ${order.id}. ${drone.id} возвращает груз поставщику.`, drone.faction);
+    log(state, `${stalled ? 'Истёк цикл ожидания разгрузки' : lostProjectSite ? 'Стройплощадка заказа недоступна' : lostDestination ? 'Склад недоступен' : 'Заказ закрыт'} · ${order?.id ?? vehicleLabel(drone)}. ${vehicleLabel(drone)} возвращает груз поставщику.`, drone.faction);
     returnHome(state, drone, destination);
     return;
   }
-  if (!availableWarehouse(state, destination, drone.faction) || !hasRoom(destination, drone.cargo)) {
+  if (!hasRoom(destination, drone.cargo)) {
     if (drone.phase !== 'blocked') {
-      log(state, `${drone.id} ждёт разгрузки: ${destination.label} ${destination.faction === drone.faction ? 'переполнен' : 'недоступен'}.`, drone.faction);
+      log(state, `${vehicleLabel(drone)} ждёт разгрузки: ${destination.label} ${destination.faction === drone.faction ? 'переполнен' : 'недоступен'}.`, drone.faction);
       if (drone.trips >= 4) recordAchievement(state, route.operator, 'Жертва собственного оптимизатора');
     }
     drone.phase = 'blocked';
     return;
   }
   addStock(destination.stock, drone.cargo);
+  recordReceipt(state, drone, destination);
+  drone.lastUnload = { minute: state.minute, warehouse: destination.id, cargo: { ...drone.cargo },
+    returning: false, ...(route.contract ? { contract: route.contract } : {}) };
   const contract = activeContract(state, route.contract);
   const operator = state.players.find(player => player.id === route.operator);
-  if (operator && state.world && !drone.recalled) recordContribution(operator, state.minute, 'delivered', cargoSize(drone.cargo));
+  let paid = 0;
+  if (operator && state.world && !drone.recalled) {
+    const units = cargoSize(drone.cargo);
+    const before = operator.contribution?.total.delivered ?? 0;
+    recordContribution(operator, state.minute, 'delivered', units);
+    if (before < 1000 && before + units >= 1000)
+      log(state, `Вестник · У ${operator.name} закончились разряды на трёхзначном счётчике. Доставлено ${before + units} ед. за сезон.`, operator.faction);
+  }
   if (contract && (!contract.supplier || contract.supplier === route.operator)) {
     const accepted = Math.min(contract.quantity - contract.accepted, drone.cargo[contract.good] ?? 0);
     if (!operator) throw new Error('Не найден исполнитель контракта.');
     contract.accepted += accepted;
-    operator.factory.credits += accepted * contract.price;
-    if (state.world && accepted > 0 && contract.accepted === contract.quantity) recordContribution(operator, state.minute, 'orders', 1);
+    paid = accepted * contract.price;
+    operator.factory.credits += paid;
+    if (state.world && accepted > 0 && contract.accepted === contract.quantity) {
+      recordContribution(operator, state.minute, 'orders', 1);
+      if (operator.contribution!.total.orders === 10)
+        log(state, `Вестник · ${operator.name} · 10 закрытых заказов за сезон. Бухгалтерия просит дать степлеру остыть.`, operator.faction);
+    }
     if (contract.municipal) removeStock(destination.stock, { [contract.good]: accepted });
     log(state, `Контракт ${contract.id}: принято ${accepted} ед., выплачено ${accepted * contract.price} кр.`, drone.faction);
   }
-  log(state, `${drone.id} разгрузил ${cargoSize(drone.cargo)} ед. · ${destination.label}`, drone.faction);
+  if (operator && state.world && !drone.recalled) recordWork(operator, {
+    minute:state.minute, kind:'delivery', units:cargoSize(drone.cargo), vehicle:drone.id,
+    destination:destination.label, project:destination.project, order:contract?.id, paid,
+  });
+  if (route.planId) receiveLeg(state, route.planId, drone.id, destination.id);
+  log(state, `${vehicleLabel(drone)} разгрузил ${cargoSize(drone.cargo)} ед. · ${destination.label}`, drone.faction);
   drone.cargo = {};
   const allowedBackhaul = !state.world || canWithdrawCargo(destination, route.operator);
   const reservedBackhaul = allowedBackhaul ? loadReservation(destination, drone.id) : undefined;
@@ -323,7 +413,10 @@ function advanceDrone(state: CampaignState, drone: Drone): void {
     if (!reservedBackhaul) removeStock(destination.stock, route.backhaul);
     drone.cargo = reservedBackhaul ?? { ...route.backhaul };
     drone.inboundTo = route.from;
-  } else if (drone.trips >= 10) recordAchievement(state, route.operator, 'Мастер пустого рейса');
+  } else if (state.world && !drone.recalled && destination.id!==drone.home) {
+    // Count only an actual empty arrival, never another operator's vehicle mileage.
+    drone.emptyReturnOperator = route.operator;
+  }
   drone.recalled = false;
   if (!route.repeat) drone.route = null;
   returnHome(state, drone, destination);
@@ -357,6 +450,18 @@ function resolveCycle(state: CampaignState): void {
   }
 }
 
+export function receivePurchases(state: CampaignState): void {
+  state.purchases = state.purchases.filter(purchase => {
+    if (purchase.arrives > state.minute) return true;
+    const store = warehouse(state, purchase.to);
+    if (warehouseLoad(store) + purchase.quantity > store.capacity) return true;
+    const good = purchase.good ?? 'lithium';
+    addStock(store.stock, { [good]: purchase.quantity });
+    log(state, `Принята поставка: ${ITEM_LABELS[good]} × ${purchase.quantity} · ${store.label}`, store.faction);
+    return false;
+  });
+}
+
 export function advanceCampaign(state: CampaignState, now: number, minuteMs: number): void {
   if (state.startedAt === null || state.ended) return;
   const duration = state.world?.duration ?? CAMPAIGN_MINUTES;
@@ -371,15 +476,7 @@ export function advanceCampaign(state: CampaignState, now: number, minuteMs: num
       if (plant.policy?.salvage) claimRecoveredCargo(plant.policy, store);
       runFactoryMinute(plant, store, day, state);
     }
-    state.purchases = state.purchases.filter(purchase => {
-      if (purchase.arrives > state.minute) return true;
-      const store = warehouse(state, purchase.to);
-      if (warehouseLoad(store) + purchase.quantity > store.capacity) return true;
-      const good = purchase.good ?? 'lithium';
-      addStock(store.stock, { [good]: purchase.quantity });
-      log(state, `Принята поставка: ${ITEM_LABELS[good]} × ${purchase.quantity} · ${store.label}`, store.faction);
-      return false;
-    });
+    receivePurchases(state);
     for (const drone of state.drones) advanceDrone(state, drone);
     for (const contract of state.contracts) {
       if (contract.deadline === state.minute) settleContract(state, contract);
@@ -394,9 +491,11 @@ export function advanceCampaign(state: CampaignState, now: number, minuteMs: num
       if (state.world) resolveWorldCycle(state);
       else resolveCycle(state);
     }
+    advanceSupplyPlans(state, now, applyCampaignCommand, CampaignError);
+    refreshDispatchVotes(state);
     if (state.minute === duration && !state.ended) {
       state.ended = true;
-      log(state, 'Кампания завершена. Ни одна фракция не выполнила условия победы.');
+      log(state, 'Время вышло. Кампания завершена вничью.');
     }
     if (state.ended) {
       if (state.world) state.world.report = makeSeasonReport(state.players);
@@ -410,19 +509,26 @@ export function advanceCampaign(state: CampaignState, now: number, minuteMs: num
 }
 
 export function applyCampaignCommand(state: CampaignState, player: Player, command: CampaignCommand, now: number): void {
-  if (command.type === 'vote') throw new CampaignError('Голосование обрабатывается сервером фракции.');
+  if (command.type === 'vote' || command.type === 'supply-plan' || command.type === 'stop-plan') throw new CampaignError('Голосование обрабатывается сервером фракции.');
   if (command.type === 'world') {
     try {
       applyWorldCommand(state, player, command.command);
+      if (player.policy && ['factory', 'repair', 'power-priority', 'import', 'extract-cargo'].includes(command.command.action))
+        delete player.policy.flow;
     } catch (error) {
       if (error instanceof WorldError) throw new CampaignError(error.message);
       throw error;
     }
     return;
   }
-  if (command.type === 'start') {
-    requireCondition(state.host === player.id && state.startedAt === null, 'Запуск доступен организатору до начала кампании.');
+  if (command.type === 'start' || command.type === 'launch') {
+    requireCondition(state.startedAt === null && !state.ended, 'Сезон уже запущен.');
+    if (command.type === 'launch') requireCondition(command.season === state.world?.season, 'Сезон изменился.');
+    else requireCondition(state.host === player.id, 'Запуск доступен организатору до начала кампании.');
     requireCondition(FACTIONS.every(faction => state.players.some(member => member.faction === faction)), 'Нужен хотя бы один игрок в каждой фракции.');
+    if (state.world) delete state.world.swaps;
+    if (command.type === 'start' && state.factionProposals)
+      state.factionProposals = state.factionProposals.filter(entry => entry.command.type !== 'launch' || entry.status !== 'pending');
     state.startedAt = now;
     log(state, 'Кампания началась.');
     return;
@@ -465,6 +571,7 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
         if (policy.interruptible) policy.interruptible = policy.interruptible.filter(id => id !== edit.id);
       }
     }
+    if (player.policy) delete player.policy.flow;
     player.factory = result.value;
     player.ports = player.ports.filter(id => state.world ? canExportBuilding(player, id) : isCampaignProduct(outputForPort(player, id)));
     player.revision++;
@@ -473,6 +580,7 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
   if (command.type === 'port') {
     requireCondition(state.world ? canExportBuilding(player, command.building) : isCampaignProduct(outputForPort(player, command.building)),
       'Выберите производственный модуль.');
+    if (player.policy) delete player.policy.flow;
     player.ports = player.ports.filter(id => id !== command.building);
     if (command.enabled) player.ports.push(command.building);
     return;
@@ -510,6 +618,11 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
           'Для этого заказа отправьте зарезервированную партию отдельным рейсом.');
         }
       }
+      if (command.contract) {
+        const order = activeContract(state, command.contract)!;
+        const plan = freightPlan(state, drone, from, to, command.cargo, player.id, order, command.batteryBelow);
+        requireCondition(!plan.reason, plan.reason ?? '');
+      }
       drone.route = { from: from.id, to: to.id, cargo: command.cargo, repeat: command.repeat,
         batteryBelow: command.batteryBelow, contract: command.contract, operator: player.id, backhaul: command.backhaul };
       takeOff(state, drone);
@@ -518,6 +631,7 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
     case 'cancel-route': {
       const drone = state.drones.find(asset => asset.id === command.drone && asset.faction === player.faction);
       requireCondition(drone?.route, 'Нет назначенного маршрута.');
+      log(state, `${vehicleLabel(drone)} · ${drone.phase === 'pickup' || drone.phase === 'idle' ? 'забор отменён, резерв освобождён' : 'повторы остановлены'}.`, drone.faction);
       if (drone.phase === 'outbound' || drone.phase === 'blocked' || drone.phase === 'return-blocked') drone.route.repeat = false;
       else {
         releaseRouteReservations(state, drone);
@@ -547,7 +661,7 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
       drone.route = { ...drone.route, to: to.id, repeat: false, contract: null, backhaul: undefined };
       drone.phase = 'outbound';
       startFlight(drone, state.minute, from, plannedFlightLeg(state, drone, from, to));
-      log(state, `${drone.id} перенаправлен · ${to.label}`, player.faction);
+      log(state, `${vehicleLabel(drone)} перенаправлен · ${to.label}`, player.faction);
       break;
     }
     case 'contract': {
@@ -581,7 +695,9 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
     case 'commission': {
       requireCondition(state.drones.filter(drone => drone.faction === player.faction).length < (state.world ? 32 : 8), 'Все места в ангаре заняты.');
       const own = warehouse(state, factoryId(player.id));
-      if ((own.stock.drone ?? 0) > 0) {
+      requireCondition(command.source !== 'factory' || (own.stock.drone ?? 0) > 0, 'На заводе нет свободного дрона.');
+      if (command.source !== 'hub' && (own.stock.drone ?? 0) > 0) {
+        requireCondition(own.faction === player.faction, 'Завод недоступен.');
         removeStock(own.stock, { drone: 1 });
         addDrone(state, player.faction, own.id);
       } else {
@@ -590,7 +706,7 @@ export function applyCampaignCommand(state: CampaignState, player: Player, comma
         removeStock(hub.stock, bill);
         addDrone(state, player.faction);
       }
-      log(state, 'Флот пополнился новым Cargo-02.', player.faction);
+      log(state, `Введён в строй ${vehicleLabel(state.drones.at(-1)!)}. Ожидает назначения рейса.`, player.faction);
       break;
     }
     case 'module': {

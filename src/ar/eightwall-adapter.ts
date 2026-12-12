@@ -7,6 +7,7 @@ import type {
   TrackingPort,
   Unsubscribe,
 } from './tracking-port';
+import { isTableSurface } from './placement-controller';
 import { poseFromXR } from './transforms';
 import { loadMarkerMetadata, loadXrRuntime } from './xr-loader';
 import { bindCanvasViewport } from './canvas-viewport';
@@ -34,6 +35,7 @@ const START_TIMEOUT_MS = 30_000;
 function mapTracking(status: string | undefined, reason: string | undefined): SlamStatus | null {
   if (reason === 'INITIALIZING') return 'initializing';
   if (status === 'NORMAL') return 'normal';
+  if (status === 'LOST' || status === 'UNAVAILABLE') return 'lost';
   if (status === 'LIMITED') return 'limited';
   return null;
 }
@@ -60,6 +62,9 @@ export class EightWallAdapter implements TrackingPort {
   private canvas: HTMLCanvasElement | null = null;
   private modules: XR8PipelineModule[] = [];
   private started = false;
+  private closed = false;
+  private low = false;
+  private renderer: THREE.WebGLRenderer | null = null;
   private releaseViewport: (() => void) | null = null;
   private starting = false;
   private startResolve: (() => void) | null = null;
@@ -83,7 +88,21 @@ export class EightWallAdapter implements TrackingPort {
     this.onError = options.onError;
   }
 
+  setLowGraphics(low: boolean): void {
+    if (this.low === low) return;
+    this.low = low;
+    if (this.canvas && this.releaseViewport) {
+      this.releaseViewport();
+      this.releaseViewport = bindCanvasViewport(this.canvas, low);
+    }
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('Запуск AR отменён.');
+  }
+
   async start(canvas: HTMLCanvasElement): Promise<void> {
+    this.assertOpen();
     if (this.starting || this.started) {
       throw new Error('AR-сессия уже запущена; для нового сеанса перезагрузите страницу.');
     }
@@ -93,12 +112,14 @@ export class EightWallAdapter implements TrackingPort {
 
     try {
       const xr8 = await loadXrRuntime();
+      this.assertOpen();
       this.xr8 = xr8;
       this.sdkVersion = typeof xr8.version === 'function' ? String(xr8.version()) : '';
       window.THREE = THREE;
       this.onLog?.('info', 'XR8 runtime loaded', { version: this.sdkVersion });
 
       const metadata = await loadMarkerMetadata(this.metadataUrl);
+      this.assertOpen();
       if (metadata.name !== this.markerName) {
         throw new Error(
           `Image target name mismatch: expected ${this.markerName}, metadata has ${metadata.name}.`,
@@ -125,7 +146,7 @@ export class EightWallAdapter implements TrackingPort {
         appModule,
       ];
       xr8.addCameraPipelineModules(this.modules);
-      this.releaseViewport = bindCanvasViewport(canvas);
+      this.releaseViewport = bindCanvasViewport(canvas, this.low);
 
       await new Promise<void>((resolve, reject) => {
         this.startResolve = resolve;
@@ -146,55 +167,48 @@ export class EightWallAdapter implements TrackingPort {
         }
       });
 
+      this.assertOpen();
       this.started = true;
       this.starting = false;
       this.onLog?.('info', 'AR camera pipeline started', {
         camera: this.cameraStatus,
       });
     } catch (error) {
-      this.releaseViewport?.();
-      this.releaseViewport = null;
-      this.starting = false;
-      this.clearStartPromise();
-      this.setStatus('lost');
-      if (this.xr8) {
-        try {
-          if (this.xr8.removeCameraPipelineModules && this.modules.length > 0) {
-            this.xr8.removeCameraPipelineModules(this.modules);
-          }
-          this.xr8.stop?.();
-        } catch {
-          // Ignore a failed cleanup; the caller shows the fallback UI.
-        }
-      }
-      this.modules = [];
-      const normalized = error instanceof Error ? error : new Error(String(error));
-      this.onLog?.('error', 'AR start failed', { message: normalized.message });
-      throw normalized;
+      await this.stop();
+      throw error;
     }
   }
 
   async stop(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.rejectStart(new Error('Запуск AR отменён.'));
     this.releaseViewport?.();
     this.releaseViewport = null;
-    this.clearStartPromise();
     const xr8 = this.xr8;
-    if (xr8) {
-      try {
-        if (xr8.removeCameraPipelineModules && this.modules.length > 0) {
-          xr8.removeCameraPipelineModules(this.modules);
-        }
-        xr8.stop?.();
-      } catch (error) {
-        this.onLog?.('warn', 'XR8 stop threw', { error: String(error) });
-      }
+    this.xr8 = null;
+    this.trackingListeners.clear();
+    this.observationListeners.clear();
+    this.lostListeners.clear();
+    this.frameListeners.clear();
+    if (xr8 && this.modules.length) {
+      try { xr8.removeCameraPipelineModules?.(this.modules); }
+      catch { this.onLog?.('warn', 'XR8 detach failed'); }
+      try { xr8.stop?.(); }
+      catch { this.onLog?.('warn', 'XR8 stop failed'); }
     }
+    if (this.renderer && this.renderer.domElement === this.canvas) {
+      try { this.renderer.dispose(); this.renderer.forceContextLoss(); }
+      catch { this.onLog?.('warn', 'XR renderer already detached'); }
+    }
+    this.renderer = null;
     this.modules = [];
     this.scene = null;
     this.camera = null;
     this.canvas = null;
-    this.setStatus('unavailable');
-    this.started = false;
+    this.lastMarkerPose = null;
+    this.status = 'unavailable';
+    this.started = this.starting = false;
   }
 
   getCamera(): THREE.Camera | null {
@@ -218,7 +232,7 @@ export class EightWallAdapter implements TrackingPort {
   }
 
   getRenderStats(): { drawCalls: number; triangles: number } {
-    const info = this.xr8?.Threejs.xrScene()?.renderer.info;
+    const info = this.renderer?.info;
     return {
       drawCalls: info?.render.calls ?? 0,
       triangles: info?.render.triangles ?? 0,
@@ -276,7 +290,7 @@ export class EightWallAdapter implements TrackingPort {
     let syncResult: unknown;
     try {
       // Current documentation: hitTest(x, y, includedTypes) -> array.
-      syncResult = fn(x, y, ['FEATURE_POINT']);
+      syncResult = fn(x, y, ['DETECTED_SURFACE', 'ESTIMATED_SURFACE', 'FEATURE_POINT']);
     } catch (error) {
       this.onLog?.('warn', 'hitTest sync form failed; trying callback form', {
         error: String(error),
@@ -341,7 +355,7 @@ export class EightWallAdapter implements TrackingPort {
           ? { w: rotation.w, x: rotation.x, y: rotation.y, z: rotation.z }
           : { w: 1, x: 0, y: 0, z: 0 },
       );
-      if (pose) return pose;
+      if (pose && isTableSurface(pose)) return pose;
     }
     return null;
   }
@@ -360,12 +374,14 @@ export class EightWallAdapter implements TrackingPort {
           this.rejectStart(new Error('XR8.Threejs.xrScene() returned null'));
           return;
         }
+        this.renderer = xrScene.renderer;
         this.scene = xrScene.scene;
         this.camera = xrScene.camera;
         this.onLog?.('info', 'XR scene ready');
         this.resolveStart();
       },
       onUpdate: (args) => {
+        if (this.closed) return;
         const reality = args?.processCpuResult?.reality;
         if (reality) this.applyReality(reality);
         const now = performance.now();
@@ -373,6 +389,7 @@ export class EightWallAdapter implements TrackingPort {
         for (const listener of this.frameListeners) listener(now);
       },
       onCameraStatusChange: (detail: XR8CameraStatusDetail) => {
+        if (this.closed) return;
         this.cameraStatus = detail?.status ?? 'failed';
         this.onLog?.('info', 'Camera status changed', { status: this.cameraStatus });
         if (this.cameraStatus === 'failed') {
@@ -388,10 +405,11 @@ export class EightWallAdapter implements TrackingPort {
         }
       },
       onException: (error) => {
+        if (this.closed) return;
         const normalized = error instanceof Error ? error : new Error(String(error));
         this.onLog?.('error', 'XR8 exception', { message: normalized.message });
-        this.onError?.(normalized);
         if (this.starting) this.rejectStart(normalized);
+        else this.onError?.(normalized);
         this.setStatus('lost');
       },
       onDetach: () => {
@@ -419,6 +437,7 @@ export class EightWallAdapter implements TrackingPort {
   }
 
   private handleImageEvent(detail: unknown, kind: 'found' | 'updated'): void {
+    if (this.closed || this.status !== 'normal') return;
     const data = detail as XR8ImageEventDetail | null;
     if (!data || data.name !== this.markerName) return;
     const poseWorld = poseFromXR(data.position, data.rotation);
@@ -483,7 +502,11 @@ export class EightWallAdapter implements TrackingPort {
   }
 
   private setStatus(status: SlamStatus): void {
-    if (this.status === status) return;
+    if (this.closed || this.status === status) return;
+    if (status !== 'normal') {
+      this.markerVisible = false;
+      this.lastMarkerPose = null;
+    }
     this.status = status;
     this.onLog?.('info', 'SLAM status changed', { status });
     for (const listener of this.trackingListeners) listener(status);

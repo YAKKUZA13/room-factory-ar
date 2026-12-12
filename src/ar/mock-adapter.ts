@@ -35,6 +35,7 @@ export class MockAdapter implements TrackingPort {
   private readonly lostListeners = new Set<(markerName: string) => void>();
   private readonly frameListeners = new Set<(timeMs: number) => void>();
   private startedAt = 0;
+  private suspended = false;
   private lastLostEmitted = false;
 
   constructor(options: MockAdapterOptions) {
@@ -95,11 +96,13 @@ export class MockAdapter implements TrackingPort {
   }
 
   pause(): void {
-    // The mock has no camera stream or engine loop to pause.
+    this.suspended = true;
+    this.setStatus('limited');
   }
 
   resume(): void {
-    // The mock has no camera stream or engine loop to resume.
+    this.suspended = false;
+    this.setStatus('normal');
   }
 
   async tryHitTest(_screenX: number, _screenY: number): Promise<RigidPose | null> {
@@ -142,7 +145,7 @@ export class MockAdapter implements TrackingPort {
   }
 
   private emitObservation(): void {
-    if (!this.markerVisible || this.status === 'unavailable' || this.status === 'lost') return;
+    if (this.suspended || !this.markerVisible || this.status !== 'normal') return;
     const pose = this.computePose(performance.now());
     const observation: MarkerObservation = {
       name: this.markerName,

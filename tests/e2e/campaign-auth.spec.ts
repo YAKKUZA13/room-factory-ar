@@ -1,0 +1,113 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test } from '@playwright/test';
+import { preview } from 'vite';
+import { completedTrainingFixture, trainingWithLine } from '../training-fixture';
+
+test('validates just the active form and restores the player’s actual enrollment stage', async ({ page, isMobile }, testInfo) => {
+  const dir = await mkdtemp(join(tmpdir(), 'room-factory-auth-'));
+  const previous = process.env.ROOM_FACTORY_CAMPAIGN_FILE;
+  process.env.ROOM_FACTORY_CAMPAIGN_FILE = join(dir, 'campaign.json');
+  let server: Awaited<ReturnType<typeof preview>> | undefined;
+  try {
+    server = await preview({ preview: { host: '127.0.0.1', port: 0 }, logLevel: 'silent' });
+    const address = server.httpServer.address();
+    if (!address || typeof address === 'string') throw new Error('Нет локального сервера.');
+    const root = `http://127.0.0.1:${address.port}/room-factory-ar/`;
+    const password = '-проверка-дефиса-';
+    const credentials = page.locator('#campaign-auth-form');
+    const login = credentials.getByLabel('Логин', { exact: true });
+    const pass = credentials.getByLabel('Пароль', { exact: true });
+    const confirm = credentials.getByLabel('Повтори пароль', { exact: true });
+    const enroll = page.locator('#campaign-join');
+    const resume = page.locator('#campaign-setup').getByRole('link', { name: 'Продолжить обучение' });
+    const registrations: string[] = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/register')) registrations.push(request.method());
+    });
+
+    await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1440, height: 900 });
+    await page.goto(root + '?campaign=map');
+    await expect(login).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath('entry.png'), scale: 'css' });
+    await page.getByRole('button', { name: 'Регистрация' }).click();
+    await expect(page.locator('#campaign-sign-in')).toHaveCount(0);
+    await login.fill('master@example.org');
+    await confirm.press('Enter');
+    await expect(login).toBeFocused();
+    await expect(login).toHaveAttribute('aria-invalid', 'true');
+    await expect(login).toHaveAccessibleDescription(/без @/);
+    await page.screenshot({ path: testInfo.outputPath('login-format.png'), scale: 'css' });
+    await login.fill('Цех-07');
+    await pass.fill('short-test');
+    await pass.press('Enter');
+    await expect(pass).toBeFocused();
+    await expect(pass).toHaveAccessibleDescription(/15/);
+    if (isMobile) await page.setViewportSize({ width: 390, height: 390 });
+    await pass.fill(password);
+    await confirm.fill('другой-пароль');
+    await confirm.press('Enter');
+    await expect(confirm).toBeFocused();
+    await expect(confirm).toBeInViewport();
+    await expect(confirm).toHaveAccessibleDescription(/не совпадают/);
+    expect(registrations).toHaveLength(0);
+    await confirm.fill(password);
+    await expect(confirm).not.toHaveAttribute('aria-invalid', 'true');
+    await confirm.press('Enter');
+    await expect(page.getByRole('link', { name: 'Пройти обучение' })).toBeVisible();
+    expect(registrations).toHaveLength(1);
+    await expect(enroll).toBeHidden();
+    if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+
+    // A real enrollment requires the server to replay the signed-in learner's actions.
+    await page.evaluate(proof => localStorage.setItem('room-factory-training-v1', JSON.stringify(proof)), trainingWithLine().proof());
+    await page.reload();
+    await expect(resume).toBeVisible();
+    await expect(enroll).toBeHidden();
+    await page.getByRole('button', { name: 'Выйти' }).click();
+    await expect(login).toBeVisible();
+    await page.getByRole('button', { name: 'Регистрация' }).click();
+    await login.fill('цех-07');
+    await pass.fill(password);
+    await confirm.fill(password);
+    await confirm.press('Enter');
+    await expect(login).toBeFocused();
+    await expect(login).toHaveAccessibleDescription(/уже занят/);
+    await page.getByRole('button', { name: 'Вход', exact: true }).click();
+    await expect(confirm).toHaveCount(0);
+    await login.fill('цех-07');
+    await pass.fill('другой-пароль-для-входа');
+    await pass.press('Enter');
+    await expect(credentials.getByRole('status')).toHaveText('Неверный логин или пароль.');
+    await pass.fill(password);
+    await pass.press('Enter');
+    await expect(resume).toBeVisible();
+    await page.evaluate(proof => localStorage.setItem('room-factory-training-v1', JSON.stringify(proof)), completedTrainingFixture());
+    await page.reload();
+    await enroll.getByLabel('Имя').fill('Технолог');
+    await enroll.getByRole('button', { name: 'Получить завод' }).click();
+    await expect(page.locator('.frontier-player')).toContainText('Технолог');
+    await page.evaluate(() => localStorage.removeItem('room-factory-training-v1'));
+    await page.goto(root + '?campaign=map#tasks');
+    await expect(page.locator('#tasks')).toBeVisible();
+    await page.getByRole('link', { name: 'Хроника', exact: true }).click();
+    await page.getByText('Аккаунт', { exact: true }).click();
+    await page.getByRole('button', { name: 'Выйти' }).click();
+    await expect(login).toBeVisible();
+
+    await page.goto(root + '?campaign=factory&mode=3d');
+    await login.fill('цех-07');
+    await pass.fill(password);
+    await pass.press('Enter');
+    await expect(page.getByTestId('tool-generator')).toBeVisible();
+    await page.locator('.workshop-map-link').click();
+    await expect(page.locator('.frontier-player')).toContainText('Технолог');
+    await expect(page.locator('#campaign-setup')).toBeHidden();
+  } finally {
+    if (server) await new Promise<void>(resolve => server!.httpServer.close(() => resolve()));
+    if (previous === undefined) delete process.env.ROOM_FACTORY_CAMPAIGN_FILE;
+    else process.env.ROOM_FACTORY_CAMPAIGN_FILE = previous;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
